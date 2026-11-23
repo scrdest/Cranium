@@ -4,7 +4,9 @@ If a copy of the MPL was not distributed with this file,
 You can obtain one at https://mozilla.org/MPL/2.0/. 
 */
 
-use bevy::{platform, prelude::*};
+use std::sync::LazyLock;
+
+use bevy::{platform, prelude::*, reflect::TypePath};
 
 // These two imports should keep you covered for day-to-day usage.
 // The CraniumPlugin is in the Prelude with the right features enabled, but it doesn't work here fsr. 
@@ -17,10 +19,77 @@ use cranium::action_runtime::{ActionTrackerState};
 use cranium::actionset::ActionSet;
 use cranium::considerations::{ConsiderationData};
 use cranium::curves::{LinearCurve, UtilityCurveExt};
+use cranium::reflectmap::optins::CraniumKvMapMarker;
+use cranium::reflectmap::{EntityMarker, ReflectMapTypeMarker, RegisterReflectMapMarker};
 use cranium::smart_object::{ActionSetStore};
 use cranium_test_plugin::CraniumTestPlugin;
 
+
+fn main() {
+    let mut app = App::new();
+
+    // A custom user-defined Curve
+    let leaky_curve = LinearCurve.hard_leak(0.5);
+
+    app
+    // Enables the main Cranium integration:
+    .add_plugins(CraniumPlugin::default())
+    
+    // Configures the app to shut down once all Actions are finished at the end of a tick, plus logs and such:
+    .add_plugins(CraniumTestPlugin)
+    
+    // We'll use 'ticking' Actions (a'la Update() method on non-ECS GameObjects) for this demo.
+    .add_plugins(TickBasedActionTrackerPlugin)
+
+    .register_map_marker::<CraniumKvMapMarker<&str, ActionState>>()
+
+    // Registering Considerations/ContextFetchers/Curves.
+    //
+    // We'll use an 'e2e::' prefix as a convention to quasi-namespace user-registered Systems. 
+    // This is not required, just a good practice to avoid key collisions from multiple Plugins. 
+    // In case of a collision, the most recently registered value takes precedence. 
+    .register_consideration(example_consideration_one, "e2e::One")
+    .register_consideration(example_consideration_two, "e2e::Two")
+    .register_consideration(example_consideration_three, "e2e::DistanceToPawn2d")
+    .register_context_fetcher(example_context_fetcher, EXAMPLE_CONTEXT_FETCHER_NAME)
+    .register_utility_curve(leaky_curve, "e2e::Linear50pHardLeak")
+    .register_action_handler(example_action_handler, "e2e::ExampleAction")
+    
+    // Setting up various demo Entities
+    .add_systems(Startup, (
+        setup_example_entity, 
+        setup_default_action_tracker_config,
+    ))
+    
+    // Setting up an Observer for our Action.
+    .add_observer(example_action)
+
+    // Adds a logging callback to let us know how and when the Action State changes.
+    .add_observer(action_state_change_observer)
+    ;
+
+    app.run();
+
+    bevy::log::info!("All actions finished - Bevy app exited successfully. Exiting Cranium shortly...");
+    // Delay the exit to let people using one-off terminal windows see what's going on.
+    let mut counter = 0u32;
+    while counter < 100 {
+        counter += 1;
+        platform::thread::sleep(core::time::Duration::from_millis(100));
+    }
+}
+
+
 const EXAMPLE_CONTEXT_FETCHER_NAME: &str = "e2e::ExampleCF";
+
+#[derive(TypePath)]
+struct StateMapMarker;
+
+impl ReflectMapTypeMarker for StateMapMarker {
+    type Value = CraniumKvMap<ActionState, ActionState>;
+    const NAME: &'static str = "CraniumExampleActionStateTransitions";
+}
+
 
 #[derive(Debug, EntityEvent)]
 struct ExampleActionEvent{
@@ -43,10 +112,23 @@ impl ExampleActionEvent {
     }
 }
 
+static STATE_TRANSITION_MAP: LazyLock<Context> = LazyLock::new(|| {
+    let mut statemap = CraniumKvMap::with_capacity(3);
+    statemap.insert(ActionState::Ready, ActionState::Running);
+    statemap.insert(ActionState::Running, ActionState::Failed);
+    statemap.insert(ActionState::Failed, ActionState::Failed);
+
+    let mut reflectmap = ReflectMap::default();
+    reflectmap.insert::<StateMapMarker>("state_mapping".into(), statemap);
+
+    cranium_core::context::Context {
+        map: reflectmap
+    }
+});
+
 fn example_action(
     trigger: On<ExampleActionEvent>, 
     associated_ai_qry: Query<NameOrEntity, With<AIController>>,
-    context_data_qry: Query<&ExampleStateMapContextComponent>,
     mut tracker_state_qry: Query<&mut ActionTrackerState>,
     mut state_writer: MessageWriter<crate::action_state::AiActionStateChangeRequest>,
 ) {
@@ -67,20 +149,9 @@ fn example_action(
         .map(|own| format!("{:}", own))
         .unwrap_or("<none>".to_string())
     ;
-
-    let context_data = context_data_qry
-        .get(event.ctx)
-        .map_err(|err| {
-            bevy::log::error!(
-                "example_action for AI {:?} - Received an invalid Context {:?} ({:?})!", 
-                ai_owner, event.ctx, err,
-            );
-            err
-        })
-        .expect("Invalid context")
-    ;
-
-    let state_mapping = &context_data.statemap;
+    let state_mapping = trigger.ctx.map.get::<StateMapMarker>(
+        "state_mapping".into()
+    );
 
     let curr_state = match maybe_tracker_state.as_ref() {
         Ok(state) => state.0.clone(),
@@ -90,15 +161,16 @@ fn example_action(
         },
     };
 
-    bevy::log::info!("example_action for AI {:?} - Current state is {:?}", ai_owner, curr_state);
+    bevy::log::info!("example_action for AI {:?} - Context => {:?}", ai_owner, trigger.ctx);
+    bevy::log::info!("example_action for AI {:?} - Statemap is {:?}; Current state is {:?}", ai_owner, state_mapping, curr_state);
 
-    let new = match state_mapping.get(&curr_state) {
+    let new = match state_mapping.map(|m| m.get(&curr_state)).flatten() {
         None => {
             bevy::log::error!(
-                "example_action for AI {:?} - could not find a mapped target state for current state {:?}, aborting!", 
-                ai_owner, curr_state
+                "example_action for AI {:?} - could not find a mapped target state for current state {:?} in map {:?}, aborting!", 
+                ai_owner, curr_state, state_mapping
             );
-            return;
+            panic!("Could not find a mapped target state from the current state!");
         },
         Some(new_state) => new_state
     };
@@ -132,51 +204,15 @@ impl Position2d {
     }
 }
 
-/// A Component storing a simple FSM-like state transition mapping. 
-/// 
-/// Only used for demonstration purposes; we'll add an example ContextFetcher 
-/// that returns Entities with this Component and use the Component in a sample 
-/// Action which will use the mapping to figure out its next State by lookup.
-#[derive(Component, Default, Debug, Clone)]
-struct ExampleStateMapContextComponent {
-    statemap: CraniumKvMap<ActionState, ActionState>
-}
-
-#[derive(Component, Default, Debug, Clone)]
-pub struct DumbMarker;
-
-/// A ContextFetcher that returns Entities with an ExampleStateMapContextComponent
+/// A ContextFetcher that returns a statically defined, single-item Context
 fn example_context_fetcher(
     inp: ContextFetcherInputs,
-    context_data_qry: Query<Entity, With<ExampleStateMapContextComponent>>,
 ) -> ContextFetcherOutputs {
     bevy::log::debug!("example_context_fetcher triggered for AI {:?}", inp.0.0);
-    context_data_qry.iter().collect()
-}
-
-fn setup_example_context(
-    mut commands: Commands,
-) {
-    let mut statemap = CraniumKvMap::with_capacity(3);
-    statemap.insert(ActionState::Ready, ActionState::Running);
-    statemap.insert(ActionState::Running, ActionState::Failed);
-    statemap.insert(ActionState::Failed, ActionState::Failed);
-
-    let component = ExampleStateMapContextComponent {statemap};
-    let backup = component.clone();
-
-    let newent = commands.spawn((
-        component,
-        DumbMarker::default(),
-    ));
-    let ctx_id = newent.id();
-
-    commands.spawn((
-        backup.clone(),
-        DumbMarker::default(),
-    ));
-
-    bevy::log::debug!("setup_example_context - Spawned a Context entity with ID {:?} w/ {:?}", ctx_id, backup)
+    let statemap = STATE_TRANSITION_MAP.clone();
+    Vec::from([
+        ThreadSafeRef::new(statemap)
+    ])
 }
 
 fn setup_example_entity(
@@ -293,7 +329,9 @@ fn example_consideration_three(
     qry: Query<&Position2d>
 ) -> ConsiderationOutputs {
     
-    let (ai, maybe_pawn, targ) = inputs.0;
+    let (ai, maybe_pawn, ctx) = inputs.0;
+
+    let targ: Option<Entity> = ctx.map.get::<EntityMarker>("targ".into()).cloned();
 
     let pawn = match maybe_pawn {
         None => {
@@ -317,15 +355,15 @@ fn example_consideration_three(
         Ok(pos) => pos,
     };
 
-    let targ_pos = match qry.get(targ) {
-        Err(_) => {
+    let targ_pos = match targ.and_then(|target| qry.get(target).ok()) {
+        None  => {
             bevy::log::error!(
                 "example_consideration_three requires the Context to have a Position2d, but Context {:?} for AI {:?} does not!",
                 targ, ai,
             );
             return None
         }
-        Ok(pos) => pos,
+        Some(pos) => pos,
     };
 
     // Calculate the actual raw score:
@@ -349,58 +387,4 @@ fn example_action_handler(
             pawn,
         )
     );
-}
-
-
-fn main() {
-    let mut app = App::new();
-
-    // A custom user-defined Curve
-    let leaky_curve = LinearCurve.hard_leak(0.5);
-
-    app
-    // Enables the main Cranium integration:
-    .add_plugins(CraniumPlugin::default())
-    
-    // Configures the app to shut down once all Actions are finished at the end of a tick, plus logs and such:
-    .add_plugins(CraniumTestPlugin)
-    
-    // We'll use 'ticking' Actions (a'la Update() method on non-ECS GameObjects) for this demo.
-    .add_plugins(TickBasedActionTrackerPlugin)
-
-    // Registering Considerations/ContextFetchers/Curves.
-    //
-    // We'll use an 'e2e::' prefix as a convention to quasi-namespace user-registered Systems. 
-    // This is not required, just a good practice to avoid key collisions from multiple Plugins. 
-    // In case of a collision, the most recently registered value takes precedence. 
-    .register_consideration(example_consideration_one, "e2e::One")
-    .register_consideration(example_consideration_two, "e2e::Two")
-    .register_consideration(example_consideration_three, "e2e::DistanceToPawn2d")
-    .register_context_fetcher(example_context_fetcher, EXAMPLE_CONTEXT_FETCHER_NAME)
-    .register_utility_curve(leaky_curve, "e2e::Linear50pHardLeak")
-    .register_action_handler(example_action_handler, "e2e::ExampleAction")
-    
-    // Setting up various demo Entities
-    .add_systems(Startup, (
-        setup_example_context, 
-        setup_example_entity, 
-        setup_default_action_tracker_config,
-    ))
-    
-    // Setting up an Observer for our Action.
-    .add_observer(example_action)
-
-    // Adds a logging callback to let us know how and when the Action State changes.
-    .add_observer(action_state_change_observer)
-    ;
-
-    app.run();
-
-    bevy::log::info!("All actions finished - Bevy app exited successfully. Exiting Cranium shortly...");
-    // Delay the exit to let people using one-off terminal windows see what's going on.
-    let mut counter = 0u32;
-    while counter < 100 {
-        counter += 1;
-        platform::thread::sleep(core::time::Duration::from_millis(100));
-    }
 }

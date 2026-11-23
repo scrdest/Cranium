@@ -459,18 +459,7 @@ pub fn decision_output_handler<I: HostIdType + 'static + Into<NativeHostIdType>>
         )
     });
 
-    let host_mapped_context = query.get(trigger.payload.action_context).and_then(|comp| {
-        Ok(comp.host_id.clone())
-    }).map_err(|err| {
-        #[cfg(feature = "logging")]
-        log::error!(
-            "decision_output_handler - failed to locate a HostMapped component on the AiActionPickedEvent Context {:?}. 
-            Error: '{}'. 
-            ActionChosen message will not be send due to invariant violation. ",
-            trigger.payload.action_context,
-            err, 
-        )
-    });
+    let host_mapped_context = &trigger.payload.action_context;
 
     let host_mapped_action = host_action_id_registry.get_host_id(&trigger.payload.action_key).or_else(|| {
         #[cfg(feature = "logging")]
@@ -483,13 +472,13 @@ pub fn decision_output_handler<I: HostIdType + 'static + Into<NativeHostIdType>>
     });
 
     match (host_mapped_agent_id, host_mapped_context, host_mapped_action) {
-        (Ok(agent_id), Ok(context), Some(action)) => {
+        (Ok(agent_id), context, Some(action)) => {
             message_queue.write(
                 QueuedApiOutMessage(
                     StagedApiOutMsg::ActionChosen { 
                         host_agent_id: agent_id.into(), 
                         host_action_id: action.as_ref().to_owned().into(), 
-                        host_context_id: context.into(), 
+                        host_context_id: context.as_ref().as_ref().to_owned(), 
                         request_key: trigger.payload.request_key.unwrap_or_default(),
                     }
                 )

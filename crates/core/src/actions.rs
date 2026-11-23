@@ -36,10 +36,9 @@ use bevy::prelude::*;
 use serde::{Serialize, Deserialize};
 
 use crate::considerations::ConsiderationData;
-use crate::types::{self, ActionContextRef, CraniumList, CraniumKvMap};
+use crate::types::{self, ActionContextRef, CraniumKvMap, CraniumList};
 use crate::identifiers::{ContextFetcherIdentifier};
 
-pub type ActionContext = Entity;
 pub type ActionKey = String;
 
 /// An Action is effectively an ActionTemplate + a selected ActionContext. 

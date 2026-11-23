@@ -582,7 +582,7 @@ fn tick_based_action_tracker_handler(
             ai, 
             tracker.0.action.action_key.to_owned(), 
             tracker.0.action.name.to_owned(), 
-            tracker.0.action.context, 
+            tracker.0.action.context.to_owned(), 
             tracker.0.score
         );
 

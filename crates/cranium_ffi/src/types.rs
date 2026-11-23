@@ -206,7 +206,7 @@ pub enum ApiOutMsg {
     ActionChosen {
         host_agent_id: NativeHostIdType, 
         host_action_id: NativeHostIdType, // TODO: review
-        host_context_id: NativeHostIdType, // TODO: review
+        host_context_id: cranium_core::types::Context,
         request_key: RequestKey,
     },
 
@@ -278,7 +278,7 @@ pub enum StagedApiOutMsg {
     ActionChosen {
         host_agent_id: NativeHostIdType, 
         host_action_id: NativeHostIdType, // TODO: review
-        host_context_id: NativeHostIdType, // TODO: review
+        host_context_id: cranium_core::types::Context, 
         request_key: RequestKey,
     },
 

@@ -11,7 +11,7 @@ use bevy::platform::prelude::{String, ToOwned};
 use bevy::platform::sync::Arc;
 use crate::reinit::{world_structure_changed, CraniumWorldStructureVersion};
 use crate::schedule;
-use crate::types::{self, ActionContext, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
+use crate::types::{self, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
 use crate::identifiers::ContextFetcherIdentifier;
 
 
@@ -28,7 +28,7 @@ use crate::identifiers::ContextFetcherIdentifier;
 /// 
 /// Note that ContextFetchers are Plain Old (Read-Only!) Systems, so you can use `Queries`, 
 /// `Resources` and all the other Bevy goodness to write your ContextFetcher logic - but you 
-/// must also include these inputs as a parameter.
+/// must ALSO include these inputs as a parameter.
 /// 
 /// The point of those inputs is to let the World inject metadata about the AI query 
 /// into your ContextFetchers so that you can use them in your own logic. 
@@ -41,7 +41,7 @@ pub type ContextFetcherInputs = bevy::prelude::In<(
 )>;
 
 /// Convenience type-alias for the output type required from a ContextFetcher System. 
-pub type ContextFetcherOutputs = crate::types::CraniumList<ActionContext>;
+pub type ContextFetcherOutputs = crate::types::ActionContextList;
 
 /// A specialization of Bevy's `System` trait (or more precisely, `ReadOnlySystem`) 
 /// that can be used as a Cranium ContextFetcher.

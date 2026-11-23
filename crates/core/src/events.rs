@@ -7,7 +7,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! Assorted Event types used by Cranium.
 
 use bevy::{ecs::{entity::{EntityHashMap, EntityHashSet}, message::MessageId}, prelude::*};
-use crate::{actions::ActionContext, types::{self, RequestKey}};
+use crate::types::{self, ActionContextRef, RequestKey};
 
 /// The core details about the action selection decision. 
 /// 
@@ -61,7 +61,7 @@ impl AiActionPickedEvent {
         ai_owner: Entity,
         action_key: crate::types::ActionKey,
         action_name: String,
-        action_context: ActionContext,
+        action_context: ActionContextRef,
         action_score: crate::types::ActionScore,
         request_key: Option<RequestKey>,
     ) -> Self {
@@ -115,7 +115,7 @@ impl AiActionPickedMessage {
         ai_owner: Entity,
         action_key: crate::types::ActionKey,
         action_name: String,
-        action_context: ActionContext,
+        action_context: ActionContextRef,
         action_score: crate::types::ActionScore,
         request_key: Option<RequestKey>,
     ) -> Self {
@@ -329,7 +329,7 @@ impl AiActionDispatchToUserCode {
         ai_owner: Entity,
         action_key: crate::types::ActionKey,
         action_name: String,
-        action_context: ActionContext,
+        action_context: ActionContextRef,
         action_score: crate::types::ActionScore,
     ) -> Self {
         
@@ -370,13 +370,7 @@ mod tests {
     use bevy::log::LogPlugin;
     use bevy::{app::ScheduleRunnerPlugin};
     use super::*;
-    use crate::ai::AIController;
-
-    #[derive(Component)]
-    struct TestContextData {
-        _foo: u8,
-        _bar: i8,
-    }
+    use crate::{ai::AIController, types::{Context, ReflectMap, ThreadSafeRef}};
 
     #[derive(Debug, Default, Event)]
     struct TestActionEvent;
@@ -390,12 +384,13 @@ mod tests {
 
         let entity = entity_cmds.id();
 
-        let ctx2 = commands.spawn(
-            TestContextData {
-                _foo: 1,
-                _bar: 2,
-            }
-        ).id();
+        let mut ctx2_reflectmap = ReflectMap::default();
+        ctx2_reflectmap.insert::<crate::reflectmap::I32Marker>("_foo".into(), 1);
+        ctx2_reflectmap.insert::<crate::reflectmap::I32Marker>("_bar".into(), 2);
+
+        let ctx2 = ThreadSafeRef::new(Context {
+            map: ctx2_reflectmap
+        });
 
         commands.trigger(AiActionPickedEvent {
             entity: entity.into(),

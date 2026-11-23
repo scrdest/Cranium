@@ -29,6 +29,7 @@ cranium-api = {version = "0.3.0", path = "crates/cranium_api", optional = true}
 cranium-ffi = {version = "0.3.0", path = "crates/cranium_ffi", optional = true}
 
 [dev-dependencies]
+bevy_reflect = { version = ">=0.19.0, <0.20.0", default-features = false}
 cranium-core = {path = "crates/core", features = ["nostd_support"] }
 cranium-bevy-plugin = {path = "crates/bevy_plugin", optional = false}
 cranium-test-plugin = {path = "crates/test_plugin", optional = false}

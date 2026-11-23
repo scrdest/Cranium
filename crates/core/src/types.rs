@@ -89,14 +89,16 @@ pub const MAX_CONSIDERATION_SCORE: ActionScore = 1.;
 pub type ActionTemplate = crate::actions::ActionTemplate;
 pub type ActionTemplateRef = ThreadSafeRef<ActionTemplate>;
 
-pub type ActionContext = crate::actions::ActionContext;
-pub type ActionContextRef = ActionContext; // currently Entity, which is Copy and serves as a reference copied.
+pub type ActionContext = crate::context::Context;
+pub type ActionContextRef = ThreadSafeRef<ActionContext>; 
 pub type ActionContextList = CraniumList<ActionContextRef>;
 
 // Type aliases - to express intent better.
 pub type AiEntity = bevy::prelude::Entity;
 pub type PawnEntity = bevy::prelude::Entity;
 pub type PawnEntityRef = Option<PawnEntity>;
+
+pub use crate::context::Context;
 
 pub use crate::context_fetchers::ContextFetcherInputs;
 pub use crate::context_fetchers::ContextFetcherOutputs;

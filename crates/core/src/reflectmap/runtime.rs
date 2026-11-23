@@ -86,11 +86,29 @@ pub trait ReflectMapTypeMarker: 'static + TypePath {
 /// See [`super::persistence::capture::capture_map`] for a function that can produce a serializable struct 
 /// out of this type, and [`super::persistence::rehydrate::rehydrate_map`] for converting the raw deserialized 
 /// type back into a [`ReflectMap`].
+#[repr(C)]
+#[derive(Debug)]
 pub struct ReflectMap {
     pub(crate) entries: HashMap<
         (&'static str, ReflectMapKey),  // Typepath/NAME of the *Key* (depending on your features)
         Box<dyn Reflect>,
     >,
+}
+
+impl Clone for ReflectMap {
+    // The Clone is implemented as reflect-clone and hope for the best
+    fn clone(&self) -> Self {
+        Self {
+            entries: self.entries
+                .iter()
+                .map(|((t, k), v)| {
+                    (
+                        (*t, k.clone()), 
+                        v.reflect_clone().expect("Reflect-Clone failed during ReflectMap cloning!"))
+                })
+                .collect()
+        }
+    }
 }
 
 impl ReflectMap {
@@ -197,9 +215,23 @@ impl ReflectMap {
         &mut self, 
         marker: &'static str, 
         key: CraniumCow<'static, str>, 
-        value: Box<dyn Reflect>
-    ) {
-        self.entries.insert((marker, key), value);
+        val: Box<dyn Reflect>
+    ) -> Option<Box<dyn Reflect>> {
+        let key_tup = (marker, key);
+
+        let existing = self.entries.insert(
+            key_tup.clone(), 
+            val
+        );
+
+        match existing {
+            Some(preex) => {
+                #[cfg(feature = "logging")]
+                bevy::log::warn!("reflectmap: Overwrote preexisting value for key {:?}!", &key_tup);
+                Some(preex)
+            }
+            None => None
+        }
     }
 
     /// Returns the length of the underlying map. 

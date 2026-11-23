@@ -907,7 +907,7 @@ pub fn trigger_dispatch_to_user_actions_eventbased(
         event.entity, 
         action_key.to_owned(), 
         event.payload.action_name.to_owned(), 
-        event.payload.action_context, 
+        event.payload.action_context.to_owned(), 
         event.payload.action_score
     );
 
@@ -938,7 +938,7 @@ pub fn trigger_dispatch_to_user_actions_messagebased(
             msg.entity, 
             action_key.to_owned(), 
             msg.payload.action_name.to_owned(), 
-            msg.payload.action_context, 
+            msg.payload.action_context.to_owned(), 
             msg.payload.action_score
         );
 
@@ -974,7 +974,7 @@ pub fn handle_dispatch_to_user_actions(
         };
 
         let ai = msg.entity;
-        let ctx = msg.action_context;
+        let ctx = msg.action_context.clone();
         let pawn = pawn_query
             .get(ai)
             .ok().flatten()
