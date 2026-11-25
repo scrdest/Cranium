@@ -19,7 +19,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 pub mod capture;
 pub mod rehydrate;
 
-use core::{any::TypeId, fmt::Debug};
+use core::fmt::Debug;
 
 use bevy::{prelude::*};
 
@@ -77,13 +77,9 @@ pub struct ReflectMapSave<SV: ReflectMapStorageValue> {
     pub entries: Vec<ReflectMapEntrySave<SV>>,
 }
 
-#[derive(Clone, Copy)]
-pub struct MarkerInfo {
-    pub typepath: &'static str,
-    pub name: &'static str,
-    pub value_type_id: TypeId,
-    pub value_type_path: &'static str,
-}
+// Re-exported for path compatibility: `MarkerInfo` is a runtime concern and now lives
+// with the registry that owns it (`reflectmap::registry`).
+pub use crate::reflectmap::registry::MarkerInfo;
 
 #[cfg(test)]
 mod test {

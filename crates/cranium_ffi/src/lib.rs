@@ -11,10 +11,16 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 
 #![no_std]
 
+extern crate alloc;
+
 mod types;
+pub mod context;
+pub mod blob;
 pub mod ffi_trait;
 pub(crate) mod host_id;
 
 pub use types::*;
+pub use context::*;
+pub use blob::*;
 pub use ffi_trait::*;
 pub use host_id::{HostIdType, TrivialHostIdType, NativeHostIdType, HostMapped};

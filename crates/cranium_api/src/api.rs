@@ -80,6 +80,22 @@ pub fn configure_for_autorun(mut app: App) -> App {
 pub fn autorun(mut app: App) {
     app
     .run();
+
+    // The server has stopped - either an explicit `cranium_shutdown` or the heartbeat timeout - and
+    // every payload it handed out belongs to an instance that no longer exists. This is a library:
+    // the host process very much survives, and may start another server later, so holding those
+    // payloads would be both a leak and a trap - a stale handle must never be able to read into the
+    // next instance. Clearing here means a host that forgot a release pays for it once, at teardown.
+    let reclaimed = cranium_ffi::BlobStore::clear();
+
+    if reclaimed > 0 {
+        #[cfg(feature = "logging")]
+        log::warn!(
+            "Cranium shut down with {} context payload(s) never released by the host; reclaimed them.",
+            reclaimed
+        );
+        let _ = reclaimed;
+    }
 }
 
 pub fn create_and_autorun() {
@@ -129,6 +145,26 @@ pub fn try_get_message_with_timeout(timeout_milliseconds: u32) -> Option<ApiOutM
 
 pub fn try_get_message_with_default_timeout() -> Option<ApiOutMsg> {
     try_get_message_with_timeout(1000)
+}
+
+/// Declares how this host wants `Context`s serialized on their way out.
+/// 
+/// Call once at startup, after the server is live. Cranium answers with
+/// `ApiOutMsg::ContextFfiNegotiated`, which reports what it will *actually* send: asking for a format
+/// that was not compiled into the library falls back to one that was, rather than failing.
+pub fn write_context_ffi_preferences(format: u16, mode: u16) -> bool {
+    match channels::IN_CHANNEL.get() {
+        Some(channel) => match channel.send(ApiInMsg::ContextFfiPreferences { format, mode }) {
+            Ok(()) => true,
+            Err(err) => {
+                #[cfg(feature = "logging")]
+                log::error!("Cranium channel send error: {}", err);
+                let _ = err;
+                false
+            }
+        },
+        None => false,
+    }
 }
 
 pub fn write_ping() -> bool {
@@ -346,6 +382,56 @@ pub fn request_despawn_batch<I: Into<NativeHostIdType> + TriviallyFFIReadable + 
     }
 }
 
+/// Declares the host's own ID for one of Cranium's Action keys.
+/// 
+/// `ActionChosen` carries the host's identifier for the chosen Action, and Cranium has no way to 
+/// invent one - so every Action key an AI can actually pick must be registered before a decision 
+/// is requested. Without a registration Cranium logs the unresolvable key and sends nothing, rather 
+/// than emitting an id the host could not map back to an Action.
+/// 
+/// Register the whole catalogue of pickable actions once, at startup. Re-registering replaces the 
+/// previous pairing (and logs if it displaced one, in either direction).
+pub fn register_host_action_id<I: Into<NativeHostIdType>, S: Into<String>>(
+    action_key: S, 
+    host_id: I,
+) -> bool {
+    let success = channels::IN_CHANNEL.get().map(|ch| {
+        ch.send(ApiInMsg::RegisterHostActionId { 
+            action_key: action_key.into(), 
+            host_id: host_id.into(), 
+        }).err()
+    })
+    .flatten()
+    .map(|e| {
+        #[cfg(feature = "logging")]
+        log::error!("Cranium channel send error: {}", e);
+        e
+    })
+    .is_none()
+    ;
+
+    success
+}
+
+fn register_host_action_id_logic<I: Into<NativeHostIdType>>(
+    action_key: cranium_ffi::FFIRawString,
+    host_id: I,
+) -> bool {
+    match unsafe {
+        // SAFETY: Invariants must be upheld by the C API users.
+        //         See docs on core::ffi::CStr::from_ptr() for a full list.
+        action_key.try_ffi_read_unsafe()
+    } {
+        Ok(safe_key) => register_host_action_id(safe_key.as_str(), host_id),
+        Err(e) => {
+            #[cfg(feature = "logging")]
+            log::error!("Error parsing an Action key for register_host_action_id_logic - {:?}", e);
+            let _ = e;
+            false
+        }
+    }
+}
+
 pub fn request_decision<I: Into<NativeHostIdType>>(host_id: I, request_key: RequestKey) -> bool {
     // As a UX convenience, querying AIs is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
@@ -393,6 +479,51 @@ fn request_spawn_logic<I: Into<NativeHostIdType>>(
     }
 }
 
+/// Returns the ABI version of this Cranium build.
+/// 
+/// A host should compare this against the value its own bindings were generated for, and refuse to 
+/// load the library if they disagree. That turns a whole class of subtle, silent misparsing - where 
+/// the two sides disagree about the layout of [`ApiOutMsg`] - into a clean startup failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_api_version() -> u32 {
+    cranium_ffi::CRANIUM_API_VERSION
+}
+
+/// Releases the payload behind `blob_id`, which came from an `ApiOutMsg::ActionChosen`.
+/// 
+/// This is the host's only obligation with respect to a context payload. Calling it twice, or for a
+/// handle that has already been swept, returns `false` and is harmless: handles are never reused, so
+/// a stale id can never resolve to someone else's context.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_blob_release(blob_id: u64) -> bool {
+    cranium_ffi::BlobStore::release(blob_id)
+}
+
+/// How many payloads Cranium is still holding. Diagnostics only.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_blob_live_count() -> u64 {
+    cranium_ffi::BlobStore::live_count() as u64
+}
+
+/// Reclaims payloads the host forgot to release, older than `max_age_seconds`.
+/// 
+/// The backstop for a leaked handle. Hosts may call this on a timer; a build that never does simply
+/// holds payloads until exit, which is a leak rather than a crash.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_blob_sweep(max_age_seconds: u64) -> u64 {
+    cranium_ffi::BlobStore::sweep(core::time::Duration::from_secs(max_age_seconds)) as u64
+}
+
+/// Bitmask of the context formats this build can produce: bit `N` is set when 
+/// `ContextFormat::from_tag(N)` is available.
+/// 
+/// Lets a host pick a format it can decode without first being told "no" by a negotiation round-trip,
+/// and is also reported in `ApiOutMsg::ContextFfiNegotiated` for hosts that prefer to read it there.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_context_formats_supported() -> u32 {
+    cranium_ffi::ContextFormat::supported_mask()
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn cranium_create_and_autorun() {
     create_and_autorun();
@@ -426,6 +557,12 @@ pub extern "C" fn cranium_try_get_message_with_default_timeout() -> cranium_ffi:
 #[unsafe(no_mangle)]
 pub extern "C" fn cranium_write_ping() -> bool {
     write_ping()
+}
+
+/// Declares the host's preferred context format and mode; see [`write_context_ffi_preferences`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_write_context_ffi_preferences(format: u16, mode: u16) -> bool {
+    write_context_ffi_preferences(format, mode)
 }
 
 
@@ -470,6 +607,26 @@ macro_rules! impl_ffi_methods_for_type {
         }
     };
 }
+
+// Same story as the macro above, but a single function per type - kept separate rather than 
+// bolted onto it, as the Action ID registration is a one-off call rather than part of the 
+// spawn/despawn/decision quartet every host makes.
+macro_rules! impl_ffi_register_host_action_for_type {
+    (
+        $name:ident,
+        $ty:ty
+    ) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(action_key: cranium_ffi::FFIRawString, host_id: $ty) -> bool {
+            register_host_action_id_logic(action_key, host_id)
+        }
+    };
+}
+
+impl_ffi_register_host_action_for_type!(cranium_register_host_action_u64, u64);
+impl_ffi_register_host_action_for_type!(cranium_register_host_action_u32, u32);
+impl_ffi_register_host_action_for_type!(cranium_register_host_action_i64, i64);
+impl_ffi_register_host_action_for_type!(cranium_register_host_action_i32, i32);
 
 impl_ffi_methods_for_type!(
     cranium_request_spawn_u64, 

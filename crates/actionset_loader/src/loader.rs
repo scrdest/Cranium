@@ -317,6 +317,36 @@ fn cleanup_timers_for_loaded_actionsets(
     timers.0.remove(&evt.filename);
 }
 
+/// Mirrors a freshly loaded (or hot-reloaded) `ActionSet` into the `ActionSetStore`.
+/// 
+/// This is the step that makes a loaded ActionSet *reachable*. The decision engine resolves an AI's
+/// smart-object keys against that resource - never against assets directly - so a file that loads
+/// but is never mirrored here is invisible to every decision. Keyed on `ActionSet.name` rather than
+/// the file path, because the name is what smart objects reference.
+fn store_loaded_actionset(
+    event: On<ActionSetLoaded>,
+    assets: Res<Assets<ActionSet>>,
+    mut store: ResMut<cranium_core::smart_object::ActionSetStore>,
+) {
+    let evt = event.event();
+
+    let Some(actionset) = assets.get(&evt.asset_handle) else {
+        // The asset was dropped between load and this observer; nothing to mirror.
+        return;
+    };
+
+    #[cfg(feature = "logging")]
+    cranium_core::bevy::log::info!(
+        "Stored ActionSet {:?} (loaded from {:?}) for AI decisions...",
+        actionset.name,
+        evt.filename
+    );
+
+    store
+    .map_by_name
+    .insert(actionset.name.to_owned(), actionset.clone());
+}
+
 
 #[derive(Default, bevy_reflect::Reflect)]
 pub struct ActionSetAssetPlugin<B: ActionSetLoaderBackend>(PhantomData<B>);
@@ -330,8 +360,12 @@ impl<B: ActionSetLoaderBackend + Default> cranium_core::bevy::app::Plugin for Ac
         .init_asset::<ActionSet>()
         .init_asset_loader::<ActionSetLoader<B>>()
         .init_resource::<AssetLoadTimeouts>()
+        // Idempotent: `CraniumPlugin` also initialises this, but the mirror observer needs it even
+        // when this plugin is used without the rest of Cranium's plugin stack.
+        .init_resource::<cranium_core::smart_object::ActionSetStore>()
         .add_observer(load_asset)
         .add_observer(cleanup_timers_for_loaded_actionsets)
+        .add_observer(store_loaded_actionset)
         .add_systems(First, countdown)
         ;
     }

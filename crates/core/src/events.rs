@@ -35,6 +35,13 @@ pub struct AiActionPickedPayload {
     /// Identifier of the request that has originally triggered this decision. 
     /// Used to tie the reponse back to the request that led to it.
     pub request_key: Option<RequestKey>,
+
+    /// Whether the Action's template declared its context single-valued (an opt-in optimisation).
+    /// 
+    /// Carried on the decision rather than re-derived downstream: the decision engine is the only
+    /// place holding the template, and a consumer that guessed would be guessing about a promise the
+    /// ActionSet author made.
+    pub single_valued_context: bool,
 }
 
 /// An Event that signals the decision engine picked the new best Action
@@ -64,6 +71,7 @@ impl AiActionPickedEvent {
         action_context: ActionContextRef,
         action_score: crate::types::ActionScore,
         request_key: Option<RequestKey>,
+        single_valued_context: bool,
     ) -> Self {
         
         #[cfg(feature = "logging")]
@@ -82,6 +90,7 @@ impl AiActionPickedEvent {
             action_context: wrapped_ctx,
             action_score: action_score,
             request_key: request_key,
+            single_valued_context: single_valued_context,
         };
 
         Self {
@@ -118,6 +127,7 @@ impl AiActionPickedMessage {
         action_context: ActionContextRef,
         action_score: crate::types::ActionScore,
         request_key: Option<RequestKey>,
+        single_valued_context: bool,
     ) -> Self {
         
         #[cfg(feature = "logging")]
@@ -136,6 +146,7 @@ impl AiActionPickedMessage {
             action_context: wrapped_ctx,
             action_score: action_score,
             request_key: request_key,
+            single_valued_context: single_valued_context,
         };
 
         Self {
@@ -400,6 +411,7 @@ mod tests {
                 action_context: ctx2,
                 action_score: 1.,
                 request_key: None,
+                single_valued_context: false,
             }
         });
     }

@@ -55,7 +55,7 @@ impl<I: HostIdType> ApiChannelsPlugin<I> {
 
 
 // TODO: Remove the Into<NativeHostIdType> bound - currently needed because FFI types require NativeHostIdType.
-impl<I: HostIdType + 'static + Into<NativeHostIdType>> Plugin for ApiChannelsPlugin<I> {
+impl<I: HostIdType + 'static + Into<NativeHostIdType> + cranium_ffi::HostIdRender> Plugin for ApiChannelsPlugin<I> {
     fn build(&self, app: &mut App) {
         // Wire up the input channel...
         let in_bound = self.in_channel_bound.unwrap_or(DEFAULT_IN_CHANNEL_BOUND);
@@ -87,6 +87,8 @@ impl<I: HostIdType + 'static + Into<NativeHostIdType>> Plugin for ApiChannelsPlu
         let to_host_id_reg: HashMap<Entity, I> = HashMap::new();
         app.insert_resource(HostIdToEntityRegistry(from_host_id_reg));
         app.insert_resource(EntityToHostIdRegistry(to_host_id_reg));
+        app.init_resource::<crate::channels::ContextFfiSettings>();
+        app.init_resource::<crate::channels::BlobSweepSchedule>();
 
         // Same, but for ActionKeys rather than Entities
         let host_action_id_map: HostActionIdMap<I> = HostActionIdMap {

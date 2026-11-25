@@ -17,13 +17,23 @@ cranium-core = {version = ">=0.1, <=0.3", path = "../core"}
 cranium-bevy-plugin = {version = ">=0.1, <=0.3", path = "../bevy_plugin", optional = false}
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = {version = ">=1.0, <2.0",optional = false}
+# Context payload backends. Versions deliberately mirror cranium-actionset-loader so the two 
+# crates cannot drift onto different codecs for the same format.
+ciborium = {version = "0.2.2", optional = true}
+rmp-serde = {version = "1.3.1", optional = true}
 safer-ffi = {version = "0.1.13",optional = false, default-features = false, features = ["alloc"]}
 # tinyvec = {version = ">=1.12.0, <2.0",optional = false, features = ["alloc"]}
 
 [dev-dependencies]
 
 [features]
-default = ["std", "logging", "debug"]
+default = ["std", "logging", "debug", "json_support"]
+
+# Context payload formats. `json_support` is on by default so that a host which has done nothing 
+# can still read what Cranium sends.
+json_support = []
+cbor_support = ["dep:ciborium"]
+msgpack_support = ["dep:rmp-serde"]
 
 std = ["cranium-core/std"]
 

@@ -45,6 +45,11 @@ use cranium_ffi::{ApiOutMsg, FFIOption, RequestKey};
 #[cfg_attr(target_os = "android", link(name = "cranium_api", kind = "dylib"))]
 #[cfg_attr(target_os = "macos", link(name = "target/debug/deps/cranium_api.dylib", kind = "dylib"))]
 unsafe extern "C" {
+    safe fn cranium_api_version() -> u32;
+    safe fn cranium_context_formats_supported() -> u32;
+    safe fn cranium_write_context_ffi_preferences(format: u16, mode: u16) -> bool;
+    safe fn cranium_blob_release(blob_id: u64) -> bool;
+    safe fn cranium_blob_live_count() -> u64;
     safe fn cranium_create_and_autorun();
     safe fn cranium_shutdown();
     safe fn cranium_keepalive();
@@ -79,6 +84,50 @@ fn create_and_autorun() {
     cranium_create_and_autorun();
 }
 
+/// Reads out whatever came back, and — crucially — releases the context payload.
+/// 
+/// The payload is Cranium's memory, not ours. Reading it is the only thing we may do with it, and
+/// `cranium_blob_release` is the single obligation that comes with that. Forgetting it does not crash
+/// anything: the payload is swept about a minute later. It just wastes that minute's worth of RAM.
+/// 
+/// `host_context` is a borrowed view, not an owned value: `ptr`/`len` point into Cranium's store and
+/// are only valid until the release call below. `is_none()` means there is no payload — either we
+/// asked for `ContextFfiMode::None`, or encoding failed. The decision itself is still valid.
+fn handle_message(msg: &ApiOutMsg) {
+    let ApiOutMsg::ActionChosen { 
+        host_agent_id, 
+        host_action_id, 
+        host_context, 
+        request_key 
+    } = msg else {
+        println!("Received a message: {}", msg);
+        return;
+    };
+
+    println!(
+        "ActionChosen - agent: {:?}, action: {:?}, request_key: {:?}",
+        host_agent_id, host_action_id, request_key,
+    );
+
+    if host_context.is_none() {
+        println!("  (no context payload attached)");
+        return;
+    }
+
+    // SAFETY: `ptr`/`len` describe a live buffer owned by Cranium, released a few lines below and
+    // not invalidated in between.
+    let bytes = unsafe { core::slice::from_raw_parts(host_context.ptr, host_context.len as usize) };
+
+    match host_context.format {
+        // JSON is the only one this example can print; see the negotiation at startup.
+        0 => println!("  context (JSON): {}", String::from_utf8_lossy(bytes)),
+        other => println!("  context (format tag {}): {} bytes", other, bytes.len()),
+    }
+
+    // The whole obligation, in one call.
+    cranium_blob_release(host_context.id);
+}
+
 /// Creates a Cranium server in the background on a worker thread.
 fn spawn_cranium_server() -> thread::JoinHandle<()> {
     thread::spawn(create_and_autorun)
@@ -96,12 +145,49 @@ fn spawn_cranium_server() -> thread::JoinHandle<()> {
 fn main() {
     let start_time = std::time::Instant::now();
     println!("Starting server at {:?}", start_time);
+
+    // --- Capability check ---
+    //
+    // None of this is required to use Cranium, but a host that skips it finds out about a mismatch
+    // later, in a far less pleasant way: these are the two things that differ silently between
+    // builds, so they are the two things worth asking about out loud.
+    let api_version = cranium_api_version();
+    if api_version != cranium_ffi::CRANIUM_API_VERSION {
+        println!(
+            "WARNING: ABI mismatch - bindings expect version {}, library reports {}.",
+            cranium_ffi::CRANIUM_API_VERSION, api_version,
+        );
+    } else {
+        println!("Cranium ABI version {}.", api_version);
+    }
+
+    let supported = cranium_context_formats_supported();
+    println!("Context formats compiled into this build: mask {:#05b}", supported);
+
     let cranium_thread = spawn_cranium_server();
     let mut ctr = 0u8;
     let mut got_start = false;
     
     while !cranium_thread.is_finished() && !got_start {
-        got_start = cranium_await_message().is_some();
+        let maybe_msg: Option<ApiOutMsg> = cranium_await_message().into();
+
+        if let Some(msg) = maybe_msg {
+            got_start = matches!(msg, ApiOutMsg::CraniumStarted);
+            handle_message(&msg);
+        }
+    }
+
+    // --- Negotiate how contexts come back ---
+    //
+    // We ask for JSON because this example prints what it receives. Asking for CBOR would work
+    // identically; we just could not show you the bytes. Cranium replies with what it will actually
+    // send, which may not be what we asked for if this build lacks that backend.
+    let requested = cranium_ffi::ContextFormat::Json.tag();
+    let requested_mode = cranium_ffi::ContextFfiMode::Full.tag();
+
+    println!("Declaring context FFI preferences: JSON / Full...");
+    if !cranium_write_context_ffi_preferences(requested, requested_mode) {
+        println!("  failed to send preferences (is the server still starting?)");
     }
 
     while !cranium_thread.is_finished() {
@@ -114,7 +200,7 @@ fn main() {
 
         let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
         if let Some(msg) = maybe_msg {
-            println!("Received a message: {}", msg);
+            handle_message(&msg);
         }
 
         ctr += 1;
@@ -161,7 +247,7 @@ fn main() {
             for _ in 0..batchsize {
                 let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
                 if let Some(msg) = maybe_msg {
-                    println!("Received a message: {}", msg);
+                    handle_message(&msg);
                 }
             }
         }
@@ -185,7 +271,7 @@ fn main() {
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_timeout(1000).into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
         }
 
@@ -198,7 +284,7 @@ fn main() {
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
         }
 
@@ -243,17 +329,17 @@ fn main() {
             // E.g. a Response carrying a Request Key=1 is addressing a Request with Request Key=1.
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
         }
 
@@ -264,7 +350,7 @@ fn main() {
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
         }
 
@@ -280,13 +366,17 @@ fn main() {
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
+
+            // Everything we were handed above should have been released by now, which is what this
+            // counter is for: it is the cheap answer to "did I leak a payload?".
+            println!("Payloads still held by Cranium: {}", cranium_blob_live_count());
         }
 
         if ctr == 7 {
@@ -298,12 +388,12 @@ fn main() {
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
             
             let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
             if let Some(msg) = maybe_msg {
-                println!("Received a message: {}", msg);
+                handle_message(&msg);
             }
         }
 
@@ -316,6 +406,9 @@ fn main() {
             // We should not reach this normally, as the timeout should kill the app.
             // For illustration though, this is how you tear down the server via FFI.
             println!("Shutting down Cranium...");
+
+            // No blob cleanup needed here: stopping the server reclaims whatever the host still holds
+            // and logs how many, so a leak is reported rather than silently inherited.
             cranium_shutdown();
         }
     }

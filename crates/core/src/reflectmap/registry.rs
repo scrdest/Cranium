@@ -10,7 +10,29 @@ use bevy::reflect::Type;
 use bevy::{platform::collections::HashMap, prelude::*};
 
 use crate::reflectmap::runtime::*;
-use crate::reflectmap::persistence::*;
+
+/// The registry record for a single registered [`ReflectMapTypeMarker`].
+/// 
+/// Holds both of the marker's identifiers — its stable [`ReflectMapTypeMarker::NAME`] and the 
+/// [`Type::path`] of the marker type — plus the identity of the value type it marks. Keeping 
+/// both directions in one record is what lets a captured map round-trip between a name-keyed 
+/// wire format and the typepath-keyed runtime map.
+/// 
+/// This lives here, rather than in `persistence`, because the registry is a RUNTIME concern: 
+/// name<->typepath resolution is needed whether or not anything is ever serialized. It used to 
+/// live behind the `reflectmap_persistence` feature, which meant `reflectmap` could not be 
+/// compiled without its own default feature.
+#[derive(Clone, Copy)]
+pub struct MarkerInfo {
+    /// The typepath of the marker type itself.
+    pub typepath: &'static str,
+    /// The developer-facing identifier ([`ReflectMapTypeMarker::NAME`]).
+    pub name: &'static str,
+    /// [`TypeId`] of the marked value type, for cheap shape checks.
+    pub value_type_id: TypeId,
+    /// Typepath of the marked value type, for diagnostics and SerDe.
+    pub value_type_path: &'static str,
+}
 
 /// An App-level registry of [`ReflectMapTypeMarker`] types, which 
 /// allows 
@@ -47,8 +69,8 @@ impl ReflectMapMarkerRegistry {
     }
 
     /// Retrieves [`MarkerInfo`] for the specified [`ReflectMapTypeMarker::NAME`] name, if registered.
-    pub fn get_by_name(&self, typepath: &str) -> Option<&MarkerInfo> {
-        self.by_typepath.get(typepath)
+    pub fn get_by_name(&self, name: &str) -> Option<&MarkerInfo> {
+        self.by_name.get(name)
     }
 
     /// Retrieves the name for the specified [`ReflectMapTypeMarker`] typepath, if registered.

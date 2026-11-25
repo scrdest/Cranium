@@ -149,3 +149,9 @@ path = "examples/e2e/e2e.rs"
 [[example]]
 name = "ai_server"
 path = "examples/ai_server/ai_server.rs"
+
+# Registers its own ActionSet/ContextFetcher/Consideration/ActionHandler in Rust, so it links
+# Cranium in-process rather than loading the DLL. Needs no feature beyond the defaults.
+[[example]]
+name = "ai_server_with_actions"
+path = "examples/ai_server_with_actions/ai_server_with_actions.rs"

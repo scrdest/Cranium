@@ -862,7 +862,10 @@ fn run_decision_for_request(
                 action_name: best_template.name.to_owned(),
                 action_context: best_context.to_owned(),
                 action_score: best_score,
-                request_key: event.request_key
+                request_key: event.request_key,
+                // The template is the only place this declaration lives; carry it on the decision so
+                // the FFI layer can honour it without reaching back into the ActionSet.
+                single_valued_context: best_template.single_valued_context,
             };
 
             if decision_engine_config.emit_picked_event {

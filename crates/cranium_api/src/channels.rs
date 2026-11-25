@@ -103,11 +103,58 @@ pub(crate) fn process_input_messages(
     mut decisions_requested_writer: MessageWriter<DecisionRequestedMsg<NativeHostIdType>>,
     mut removal_rq_writer: MessageWriter<HostEntityRequestRemovalMessage<NativeHostIdType>>,
     mut upsert_rq_writer: MessageWriter<spawn::HostSpawnRequestMsg<NativeHostIdType>>,
+    mut ffi_settings: ResMut<ContextFfiSettings>,
+    // Optional because the map is only inserted for the host-ID type the plugin was declared with,
+    // and the inbound channel is always `NativeHostIdType`. An app that declared a custom host-ID
+    // type therefore has no map here - and would have had no ActionChosen output to fill anyway.
+    mut host_action_ids: Option<ResMut<HostActionIdMap<NativeHostIdType>>>,
 ) {
     in_channel.receiver.try_iter().enumerate().for_each(|(i, msg)| {
         #[cfg(feature = "logging")]
         log::debug!("Received input message {:?} - {:?}", i, msg);
         match msg {
+            ApiInMsg::ContextFfiPreferences { format, mode } => {
+                // The host's request is a preference, not a demand: a format that was not compiled
+                // into this build falls back to the default rather than failing the negotiation.
+                let (resolved_format, resolved_mode) = resolve_ffi_preference(format, mode);
+
+                ffi_settings.format = resolved_format;
+                ffi_settings.mode = resolved_mode;
+
+                #[cfg(feature = "logging")]
+                log::info!(
+                    "Context FFI negotiation - host asked for format {:?} / mode {:?}, using {:?} / {:?}.",
+                    format,
+                    mode,
+                    resolved_format,
+                    resolved_mode,
+                );
+
+                message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::ContextFfiNegotiated {
+                    format: resolved_format.tag(),
+                    mode: resolved_mode.tag(),
+                    supported_mask: cranium_ffi::ContextFormat::supported_mask(),
+                }));
+            },
+
+            ApiInMsg::RegisterHostActionId { action_key, host_id } => {
+                match host_action_ids.as_mut() {
+                    Some(map) => {
+                        map.insert(host_id, action_key);
+                        #[cfg(feature = "logging")]
+                        log::debug!("Registered a Host ID for an Action key");
+                    }
+                    None => {
+                        // Never silent: this is the difference between "the host never gets an
+                        // ActionChosen" and "the host gets one it can interpret".
+                        #[cfg(feature = "logging")]
+                        log::error!(
+                            "Received a Host Action ID registration, but this app has no HostActionIdMap for NativeHostIdType - ignoring it, and ActionChosen messages will not be emitted."
+                        );
+                    }
+                }
+            },
+
             ApiInMsg::Ping => {
                 message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::Pong));
                 #[cfg(feature = "logging")]
@@ -179,7 +226,12 @@ pub(crate) fn process_queued_output_messages<const TIMEOUT_MILISECONDS: u64>(
     time: Res<Time<Real>>, 
     mut string_stash: ResMut<SentMessageStore>,
     mut message_queue: MessageReader<QueuedApiOutMessage>, 
+    mut blob_sweeper: ResMut<BlobSweepSchedule>,
 ) {
+    // Housekeeping for the payload store: reclaim anything the host forgot to release. Throttled
+    // inside the schedule, so on most frames this is one comparison and no lock.
+    blob_sweeper.maybe_sweep(cranium_core::bevy::platform::time::Instant::now());
+
     for (queued_msg, msg_id) in message_queue.read_with_id() {
         let output_message = &queued_msg.0;
 
@@ -288,11 +340,277 @@ pub(crate) struct HostEntityRemovalTriggered {
     pub request_key: RequestKey,
 }
 
-#[derive(Default, Resource)]
+#[derive(Resource)]
 pub struct HostIdToEntityRegistry<T: HostIdType>(pub HashMap<T, Entity>);
 
-#[derive(Default, Resource)]
+// Hand-written rather than derived: `#[derive(Default)]` would require `T: Default`, which no host-ID
+// type has any reason to implement. An empty map needs no default id.
+impl<T: HostIdType> Default for HostIdToEntityRegistry<T> {
+    fn default() -> Self {
+        Self(HashMap::default())
+    }
+}
+
+#[derive(Resource)]
 pub struct EntityToHostIdRegistry<T: HostIdType>(pub(crate) HashMap<Entity, T>);
+
+impl<T: HostIdType> Default for EntityToHostIdRegistry<T> {
+    fn default() -> Self {
+        Self(HashMap::default())
+    }
+}
+
+/// How the AI Server serializes a `Context` on its way out to the host.
+/// 
+/// A plain `Resource`, so a host tunes it after adding the plugin:
+/// `app.insert_resource(ContextFfiSettings { format: ContextFormat::Cbor, ..Default::default() })`.
+#[derive(Resource, Debug, Clone, Copy)]
+pub struct ContextFfiSettings {
+    pub format: cranium_ffi::ContextFormat,
+    /// Whether to serialize at all. `None` means the host only wants the action key.
+    pub mode: cranium_ffi::ContextFfiMode,
+    /// Ceiling on a single payload; oversize contexts shed entries and set `truncated`.
+    pub max_bytes: usize,
+}
+
+/// Resolves a host's `ContextFfiPreferences` against what this build can actually deliver.
+/// 
+/// Out of the message handler so it can be tested without an `App`: every interesting case here is
+/// about what happens when the host asks for something this build cannot produce, and that is not a
+/// thing a scheduling test should have to set up.
+fn resolve_ffi_preference(
+    format: u16,
+    mode: u16,
+) -> (cranium_ffi::ContextFormat, cranium_ffi::ContextFfiMode) {
+    let resolved_format = cranium_ffi::ContextFormat::from_tag(format)
+        .filter(|format| format.is_supported())
+        // Fall back to whatever *this* build can actually produce, not blindly to JSON: a build with
+        // `json_support` off would otherwise "negotiate" a format it cannot encode.
+        .or_else(|| {
+            [
+                cranium_ffi::ContextFormat::Json,
+                cranium_ffi::ContextFormat::Cbor,
+                cranium_ffi::ContextFormat::MessagePack,
+            ]
+            .into_iter()
+            .find(|format| format.is_supported())
+        })
+        // Nothing compiled at all; report the default and let the encode step fail loudly.
+        .unwrap_or(cranium_ffi::ContextFormat::DEFAULT);
+
+    let resolved_mode = cranium_ffi::ContextFfiMode::from_tag(mode)
+        .unwrap_or(cranium_ffi::ContextFfiMode::DEFAULT);
+
+    (resolved_format, resolved_mode)
+}
+
+#[cfg(test)]
+mod negotiation_test {
+    use super::*;
+
+    use cranium_ffi::{ContextFfiMode, ContextFormat};
+
+    #[test]
+    fn an_available_format_is_honoured() {
+        for format in [ContextFormat::Json, ContextFormat::Cbor, ContextFormat::MessagePack] {
+            if !format.is_supported() {
+                continue;
+            }
+
+            let (resolved, mode) =
+                resolve_ffi_preference(format.tag(), ContextFfiMode::Full.tag());
+
+            assert_eq!(resolved, format);
+            assert_eq!(mode, ContextFfiMode::Full);
+        }
+    }
+
+    #[test]
+    fn an_unavailable_format_falls_back_to_one_that_is() {
+        let unavailable = [ContextFormat::Json, ContextFormat::Cbor, ContextFormat::MessagePack]
+            .into_iter()
+            .find(|format| !format.is_supported());
+
+        let Some(unavailable) = unavailable else {
+            // Every backend is compiled into this build, so there is no fallback to exercise.
+            return;
+        };
+
+        let (resolved, _) = resolve_ffi_preference(unavailable.tag(), ContextFfiMode::Full.tag());
+
+        assert!(resolved.is_supported(), "negotiated a format this build cannot encode");
+        assert_ne!(resolved, unavailable);
+    }
+
+    #[test]
+    fn an_unknown_tag_falls_back_rather_than_failing() {
+        let (format, mode) = resolve_ffi_preference(999, 999);
+
+        assert_eq!(format, ContextFormat::DEFAULT);
+        assert_eq!(mode, ContextFfiMode::DEFAULT);
+    }
+
+    #[test]
+    fn asking_for_no_serialization_is_honoured() {
+        let (_, mode) =
+            resolve_ffi_preference(ContextFormat::DEFAULT.tag(), ContextFfiMode::None.tag());
+
+        assert_eq!(mode, ContextFfiMode::None);
+    }
+}
+
+/// Pace-keeping for the blob store's backstop.
+/// 
+/// The host is meant to release every payload it is handed; this exists for when it isn't. Sweeping
+/// walks the whole store under a lock, so it is *throttled* rather than run every frame: on the 
+/// output pump's hot path, the difference between "every frame" and "every few seconds" is the 
+/// difference between a lock per message and one nobody notices.
+/// 
+/// A host that would rather drive this itself can still call `cranium_blob_sweep`; the two do not
+/// conflict, they just both take the store's lock for a moment.
+#[derive(Resource, Debug)]
+pub struct BlobSweepSchedule {
+    /// How old an unreleased payload must be before it is reclaimed.
+    pub deadline: core::time::Duration,
+    /// How often the check runs.
+    pub interval: core::time::Duration,
+    /// When the last actual sweep happened. `None` means "never", so the first check is always due.
+    last_sweep: Option<cranium_core::bevy::platform::time::Instant>,
+}
+
+impl Default for BlobSweepSchedule {
+    fn default() -> Self {
+        Self {
+            deadline: cranium_ffi::BLOB_DEFAULT_DEADLINE,
+            interval: core::time::Duration::from_secs(10),
+            last_sweep: None,
+        }
+    }
+}
+
+impl BlobSweepSchedule {
+    /// True when a sweep is due. Pure, so the policy is testable without a clock or a store.
+    pub fn should_sweep(&self, now: cranium_core::bevy::platform::time::Instant) -> bool {
+        match self.last_sweep {
+            Some(last) => now.duration_since(last) >= self.interval,
+            None => true,
+        }
+    }
+
+    /// Sweeps if due, returning how many payloads were reclaimed.
+    pub fn maybe_sweep(&mut self, now: cranium_core::bevy::platform::time::Instant) -> usize {
+        if !self.should_sweep(now) {
+            return 0;
+        }
+
+        self.last_sweep = Some(now);
+        cranium_ffi::BlobStore::sweep(self.deadline)
+    }
+}
+
+#[cfg(test)]
+mod blob_sweep_test {
+    use super::*;
+
+    use cranium_core::bevy::platform::time::Instant;
+
+    #[test]
+    fn the_first_check_is_always_due() {
+        let schedule = BlobSweepSchedule::default();
+
+        assert!(schedule.should_sweep(Instant::now()));
+    }
+
+    #[test]
+    fn a_check_inside_the_interval_is_skipped() {
+        let start = Instant::now();
+        let mut schedule = BlobSweepSchedule::default();
+        schedule.last_sweep = Some(start);
+
+        let half_interval = schedule.interval / 2;
+
+        assert!(!schedule.should_sweep(start + half_interval));
+    }
+
+    #[test]
+    fn a_check_past_the_interval_is_due() {
+        let start = Instant::now();
+        let mut schedule = BlobSweepSchedule::default();
+        schedule.last_sweep = Some(start);
+
+        let interval = schedule.interval;
+
+        assert!(schedule.should_sweep(start + interval));
+    }
+
+    #[test]
+    fn a_skipped_check_does_not_postpone_the_next_sweep() {
+        let start = Instant::now();
+        let mut schedule = BlobSweepSchedule::default();
+        schedule.last_sweep = Some(start);
+
+        let half_interval = schedule.interval / 2;
+        let interval = schedule.interval;
+
+        // A call that is not due must leave the schedule untouched, or a busy frame loop would push
+        // the next real sweep out forever.
+        assert_eq!(schedule.maybe_sweep(start + half_interval), 0);
+        assert!(schedule.should_sweep(start + interval));
+    }
+}
+
+impl Default for ContextFfiSettings {
+    fn default() -> Self {
+        Self {
+            format: cranium_ffi::ContextFormat::DEFAULT,
+            mode: cranium_ffi::ContextFfiMode::DEFAULT,
+            max_bytes: 64 * 1024,
+        }
+    }
+}
+
+/// Serializes a context for the FFI boundary, stores the bytes and returns a handle to them.
+/// 
+/// This never surfaces an error. A serialization failure is logged and becomes `FfiBlob::NONE`,
+/// because a decision whose context could not be encoded is still worth delivering — the host loses
+/// the context, not the action.
+fn encode_context_for_ffi<I: HostIdType + cranium_ffi::HostIdRender>(
+    context: &cranium_core::types::Context,
+    markers: &cranium_core::reflectmap::ReflectMapMarkerRegistry,
+    registry: &cranium_core::bevy::reflect::TypeRegistry,
+    host_ids: &EntityToHostIdRegistry<I>,
+    settings: &ContextFfiSettings,
+    single_valued: bool,
+) -> cranium_ffi::BlobHandle {
+    if settings.mode == cranium_ffi::ContextFfiMode::None {
+        return cranium_ffi::BlobHandle::NONE;
+    }
+
+    let encode_settings = crate::context_payload::ContextEncodeSettings {
+        format: settings.format,
+        single_valued,
+        max_bytes: settings.max_bytes,
+    };
+
+    match crate::context_payload::encode_context(
+        context,
+        markers,
+        registry,
+        &encode_settings,
+        host_ids,
+    ) {
+        Ok(encoded) => cranium_ffi::BlobStore::store(encoded.bytes, settings.format),
+        Err(err) => {
+            #[cfg(feature = "logging")]
+            cranium_core::bevy::log::error!(
+                "decision_output_handler - context encoding failed, sending the decision with no context payload: {:?}",
+                err
+            );
+            let _ = err;
+            cranium_ffi::BlobHandle::NONE
+        }
+    }
+}
 
 
 /// A System that simply converts DecisionRequestedMsgs into Observer triggers 
@@ -439,10 +757,14 @@ impl<I: HostIdType + 'static> HostActionIdMap<I> {
     }
 }
 
-pub fn decision_output_handler<I: HostIdType + 'static + Into<NativeHostIdType>> (
+pub fn decision_output_handler<I: HostIdType + cranium_ffi::HostIdRender + 'static + Into<NativeHostIdType>> (
     trigger: On<AiActionPickedEvent>,
     query: Query<&HostMapped<I>>,
     host_action_id_registry: Res<HostActionIdMap<I>>,
+    host_id_registry: Res<EntityToHostIdRegistry<I>>,
+    markers: Res<cranium_core::reflectmap::ReflectMapMarkerRegistry>,
+    type_registry: Res<AppTypeRegistry>,
+    ffi_settings: Res<ContextFfiSettings>,
     mut message_queue: MessageWriter<QueuedApiOutMessage>,
 ) {
     let tgt = trigger.event_target();
@@ -473,12 +795,25 @@ pub fn decision_output_handler<I: HostIdType + 'static + Into<NativeHostIdType>>
 
     match (host_mapped_agent_id, host_mapped_context, host_mapped_action) {
         (Ok(agent_id), context, Some(action)) => {
+            let context = context.as_ref().as_ref().to_owned();
+
+            let host_context = encode_context_for_ffi(
+                &context,
+                &markers,
+                &type_registry.read(),
+                &host_id_registry,
+                &ffi_settings,
+                // The ActionSet author's opt-in, carried here by the decision engine. Cranium still
+                // only honours it if the claim holds at encode time.
+                trigger.payload.single_valued_context,
+            );
+
             message_queue.write(
                 QueuedApiOutMessage(
                     StagedApiOutMsg::ActionChosen { 
                         host_agent_id: agent_id.into(), 
                         host_action_id: action.as_ref().to_owned().into(), 
-                        host_context_id: context.as_ref().as_ref().to_owned(), 
+                        host_context,
                         request_key: trigger.payload.request_key.unwrap_or_default(),
                     }
                 )

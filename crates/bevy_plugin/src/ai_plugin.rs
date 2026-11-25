@@ -4,6 +4,7 @@ If a copy of the MPL was not distributed with this file,
 You can obtain one at https://mozilla.org/MPL/2.0/. 
 */
 
+#[cfg(feature = "logging")]
 use cranium_core::bevy;
 use cranium_core::bevy::prelude::*;
 use cranium_core::actions;
@@ -50,6 +51,9 @@ impl CraniumPluginBuilder {
         ;
 
         if dispatch_methods_used < 1 {
+            // `bevy::log` only exists when the `logging` feature is on, which is why this is gated.
+            // Losing the warning is the price of a build with no logger to warn through.
+            #[cfg(feature = "logging")]
             bevy::log::warn!(
                 "No dispatch backends enabled for CraniumPlugin! 
                 This is fine if you are using your own CUSTOM dispatch, but if not, 

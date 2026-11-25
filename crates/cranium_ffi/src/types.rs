@@ -184,6 +184,35 @@ pub enum ApiInMsg {
     RequestDecision {
         targets: Vec<(RequestKey, NativeHostIdType)>,
     },
+
+    /// Declares how the host wants `Context`s serialized on their way out.
+    /// 
+    /// Sent once at startup. Cranium answers with `ApiOutMsg::ContextFfiNegotiated` saying what it 
+    /// will *actually* do, because the requested format may not have been compiled into this build.
+    /// Unknown or unsupported tags are not an error: they fall back to the default and the reply 
+    /// reports the fallback, so a newer host still gets a usable answer from an older library.
+    ContextFfiPreferences {
+        /// [`ContextFormat`](crate::context::ContextFormat) tag.
+        format: u16,
+        /// [`ContextFfiMode`](crate::context::ContextFfiMode) tag.
+        mode: u16,
+    },
+
+    /// Declares the host's own identifier for one of Cranium's Action keys.
+    /// 
+    /// Cranium cannot invent an identifier for your Actions: `ActionChosen` has to carry *your* id 
+    /// for the Action, so the pairing has to be declared before any AI that can pick that Action is 
+    /// asked to decide. Until a key is registered, Cranium will not emit `ActionChosen` for it at 
+    /// all - it logs the unresolvable key instead of shipping an id the host cannot interpret. 
+    /// 
+    /// Idempotent: re-registering a key replaces the previous pairing (and logs if it displaced 
+    /// something in either direction). See `cranium_register_host_action_*` for the C entry points.
+    RegisterHostActionId {
+        /// The `action_key` of the Action, as it appears in your ActionSets.
+        action_key: String,
+        /// Whatever your application calls this Action.
+        host_id: NativeHostIdType,
+    },
 }
 
 /// A repr(C) enum of all possible things Cranium will message about externally. 
@@ -206,7 +235,13 @@ pub enum ApiOutMsg {
     ActionChosen {
         host_agent_id: NativeHostIdType, 
         host_action_id: NativeHostIdType, // TODO: review
-        host_context_id: cranium_core::types::Context,
+        /// The serialized `Context`, as a handle into the blob store.
+        /// 
+        /// Not a `Context`: that is a type-erased hash map with no stable layout, so passing it 
+        /// across a C boundary was never meaningful. The host reads the bytes it is pointed at, then 
+        /// calls `cranium_blob_release`. `is_none()` means "no payload" - either the host asked for 
+        /// `ContextFfiMode::None`, or encoding failed; the decision itself is always still valid.
+        host_context: crate::context::FfiBlob,
         request_key: RequestKey,
     },
 
@@ -225,6 +260,16 @@ pub enum ApiOutMsg {
     // Feedback for Despawn ops
     EntityDespawnSuccessful(FFIOption<NativeHostIdType>, RequestKey),
     EntityDespawnError(FFIOption<NativeHostIdType>, RequestKey, FFIRawString),
+
+    /// Cranium's answer to [`ApiInMsg::ContextFfiPreferences`]: what it will actually send.
+    /// 
+    /// `format` and `mode` are the values in force, which may differ from what was asked for. 
+    /// `supported_mask` lets a host see the alternatives instead of negotiating by trial and error.
+    ContextFfiNegotiated {
+        format: u16,
+        mode: u16,
+        supported_mask: u32,
+    },
 }
 
 impl Display for ApiOutMsg {
@@ -278,7 +323,11 @@ pub enum StagedApiOutMsg {
     ActionChosen {
         host_agent_id: NativeHostIdType, 
         host_action_id: NativeHostIdType, // TODO: review
-        host_context_id: cranium_core::types::Context, 
+        /// Already encoded and stored: the decision handler is the last place that has the marker
+        /// registry, the type registry and the host-id registry in hand, so it serializes there and
+        /// passes only a handle along the channel. This type stays out of `repr(C)`, so nothing here
+        /// crosses the ABI; the handle itself is what [`ApiOutMsg::ActionChosen`] exposes.
+        host_context: crate::context::BlobHandle, 
         request_key: RequestKey,
     },
 
@@ -297,6 +346,13 @@ pub enum StagedApiOutMsg {
     // Feedback for Despawn ops
     EntityDespawnSuccessful(FFIOption<NativeHostIdType>, RequestKey),
     EntityDespawnError(FFIOption<NativeHostIdType>, RequestKey, Arc<String>), 
+
+    /// Cranium's answer to [`ApiInMsg::ContextFfiPreferences`]: what it will actually send.
+    ContextFfiNegotiated {
+        format: u16,
+        mode: u16,
+        supported_mask: u32,
+    },
 }
 
 impl StagedApiOutMsg {
@@ -322,15 +378,21 @@ impl Into<ApiOutMsg> for StagedApiOutMsg {
             Self::ActionChosen { 
                 host_agent_id, 
                 host_action_id, 
-                host_context_id, 
+                host_context, 
                 request_key 
             } => {
                 ApiOutMsg::ActionChosen { 
                     host_agent_id, 
                     host_action_id, 
-                    host_context_id, 
+                    // Resolved here, at hand-off, so the pointer is fresh even if this message sat in
+                    // the queue for a while.
+                    host_context: host_context.resolve(), 
                     request_key: request_key
                 }
+            },
+
+            Self::ContextFfiNegotiated { format, mode, supported_mask } => {
+                ApiOutMsg::ContextFfiNegotiated { format, mode, supported_mask }
             },
             Self::NoActionChosen { host_agent_id, request_key, comment } => {
                 ApiOutMsg::NoActionChosen { 

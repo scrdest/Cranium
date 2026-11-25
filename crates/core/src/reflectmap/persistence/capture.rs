@@ -18,7 +18,9 @@ use crate::reflectmap::persistence::*;
 #[derive(Debug)]
 pub enum CaptureError {
     MissingMarker { marker: TypeId, key: String },
-    MarkerNotRegistered { name: &'static str },
+    /// The map held a value under a marker that was never registered with the app.
+    /// Carries the marker's typepath, which is all that is known at this point.
+    MarkerNotRegistered { typepath: &'static str },
     Serialize { key: String, source: String },
     /// A value whose type disagrees with its marker's declared Value type.
     ValueTypeMismatch { key: String, expected: &'static str, found: String },
@@ -47,8 +49,7 @@ pub fn capture_map<SV: ReflectMapStorageValue>(
     for ((typepath, key), value) in map.iter_raw() {
         let info = markers.by_typepath
             .get(typepath)
-            .ok_or(CaptureError::MarkerNotRegistered { name: "<unknown>" })?
-        ;
+            .ok_or(CaptureError::MarkerNotRegistered { typepath: *typepath })?;
 
         // Integrity: the stored value must match the marker's declared shape.
         let found = value.reflect_type_path().to_string();
