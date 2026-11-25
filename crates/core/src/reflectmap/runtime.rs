@@ -1,3 +1,8 @@
+/* 
+This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. 
+If a copy of the MPL was not distributed with this file, 
+You can obtain one at https://mozilla.org/MPL/2.0/. 
+*/
 //! Contains the ReflectMap stuff that you actually care about during the program's lifetime 
 //! (as opposed to persistence, which outlives the program).
 

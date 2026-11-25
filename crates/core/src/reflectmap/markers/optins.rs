@@ -1,3 +1,8 @@
+/* 
+This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. 
+If a copy of the MPL was not distributed with this file, 
+You can obtain one at https://mozilla.org/MPL/2.0/. 
+*/
 //! "Template" markers for generic types that you need to opt into for your own Apps.
 //! 
 //! Every distinct combination of generic types needs to be registered into the App; 

@@ -1,3 +1,21 @@
+/* 
+This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. 
+If a copy of the MPL was not distributed with this file, 
+You can obtain one at https://mozilla.org/MPL/2.0/. 
+*/
+//! Persistence for ReflectMaps - turning one into plain serializable data 
+//! (`capture`) and back again (`rehydrate`).
+//! 
+//! Plain SerDe cannot express this on its own: a map entry is keyed by a 
+//! (type marker, name) pair, and its value is type-erased. A round-trip therefore 
+//! has to carry the marker identity *alongside* the value rather than inside it - 
+//! which is precisely what `ReflectMapEntrySave` stores, and why rehydration needs 
+//! the app's own marker registry to put the concrete types back.
+//! 
+//! Rehydration is deliberately lossy-tolerant: entries that cannot be resolved are 
+//! reported (see `RehydrateReport`) rather than treated as fatal, so one unknown 
+//! type does not cost you every other entry in the save.
+//! 
 pub mod capture;
 pub mod rehydrate;
 
