@@ -39,6 +39,9 @@ request decision for 4                             -> decision engine scores dem
                                                    -> ActionTracker -> ActionHandler runs
                                                    -> ActionState::Succeeded -> tracker cleanup
 <- ActionChosen { agent 4, action 1, JSON context }
+
+spawn 6  {"DemoThingThatDoesNotExist": {}}         -> rejected: no such registered type
+<- EntitySpawnError { host 6, text payload }
 ```
 
 The agent sits at `(10,10)`, the target at `(100,100)`, so the raw distance is `127.28`. The ActionSet
@@ -72,7 +75,9 @@ meaningful on the other side of the boundary.
 - **Wait for `CraniumStarted` before talking.** A server living in another thread has no other way to
   announce that its channels exist. Poll with a real deadline, as `await_server_start` does.
 - **Release payloads.** Read `ptr`/`len`, decode, then release the handle. `Payloads still held by
-  Cranium: 0` at the end of the run is the example checking its own homework.
+  Cranium: 0` at the end of the run is the example checking its own homework. Error text is a payload
+  too (`format == 0xFFFF`), so the same call releases it - this example asks for a deliberately invalid
+  spawn to show that path, and `print_text` shows the read-then-release pattern.
 
 ## Running it
 
@@ -81,5 +86,6 @@ cargo run --example ai_server_with_actions
 ```
 
 No DLL needs to be built or loaded first: the server is linked in as a library, which is the whole point of
-the fork. Expect the negotiation, the two spawn confirmations, a `demo::Approach` log line, the
-`ActionChosen` message with its JSON payload, `Payloads still held by Cranium: 0`, and a clean exit.
+the fork. Expect `Cranium ABI version 1.`, the negotiation, the rejected spawn with its error text, the two
+spawn confirmations, a `demo::Approach` log line, the `ActionChosen` message with its JSON payload,
+`Payloads still held by Cranium: 0`, and a clean exit.

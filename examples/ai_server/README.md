@@ -84,3 +84,28 @@ ActionSet that opted into single-valued contexts) or an array of entries, each
 `dropped` counts slots Cranium could not include - an unregistered marker, a value type with no 
 serializer, an entity it could not map to one of your ids - so a nonzero value is worth logging rather 
 than ignoring. `truncated` means the payload hit its size ceiling and entries were shed.
+
+### Text comes back the same way
+
+Error text - `EntitySpawnError`, `EntityDespawnError`, and the `comment` on `NoActionChosen` - is a
+payload too, with `format == 0xFFFF` (`BLOB_FORMAT_TEXT`). Read it the same way and **release it the
+same way**; there is no second convention to remember. Two details:
+
+* The bytes are NUL-terminated as a convenience, so a C host can print one with `%s` - but `len` is
+  authoritative and does not count the terminator. `printf("%.*s", (int)len, ptr)` is the safe idiom.
+* Text is a payload on the same terms as a context: it stays valid until you release it, and once
+  released it reads as `<released>` rather than as whatever memory occupies that address. Two messages
+  that happen to share a `request_key` own independent payloads.
+
+Text that is never released is swept like a context (about a minute), so a leak costs memory, not
+correctness.
+
+### When a payload handle dies
+
+A handle stays readable from the moment you receive it until one of two things happens: you release it,
+or Cranium's backstop reclaims it (about a minute after it was created, if you never released it). No
+other message, decision or entity operation can invalidate a handle you are holding - not even the
+thousandth payload minted a microsecond after yours.
+
+Once the backstop has reclaimed an entry, `cranium_blob_release` returns false and the payload reads as
+`<released>`. That is not an error; there is simply nothing left to free.

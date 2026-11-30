@@ -3,9 +3,9 @@ This Source Code Form is subject to the terms of the Mozilla Public License, v. 
 If a copy of the MPL was not distributed with this file, 
 You can obtain one at https://mozilla.org/MPL/2.0/. 
 */
-use core::{ffi::CStr, fmt::Display, str::Utf8Error};
+use core::{fmt::Display, str::Utf8Error};
 
-use crate::{TriviallyFFIReadable, host_id::NativeHostIdType};
+use crate::{TriviallyFFIReadable, context::FfiBlob, host_id::NativeHostIdType};
 
 // We need this import or Cargo complains about panic unwinding vOv
 use cranium_core::bevy::{platform::sync::Arc, prelude::*};
@@ -250,16 +250,16 @@ pub enum ApiOutMsg {
     NoActionChosen {
         host_agent_id: NativeHostIdType, 
         request_key: RequestKey,
-        comment: FFIOption<FFIRawString>, 
+        comment: FfiBlob, 
     },
 
     // Feedback for Spawn ops
     EntitySpawnSuccessful(NativeHostIdType, RequestKey),
-    EntitySpawnError(NativeHostIdType, RequestKey, FFIRawString), 
+    EntitySpawnError(NativeHostIdType, RequestKey, FfiBlob), 
 
     // Feedback for Despawn ops
     EntityDespawnSuccessful(FFIOption<NativeHostIdType>, RequestKey),
-    EntityDespawnError(FFIOption<NativeHostIdType>, RequestKey, FFIRawString),
+    EntityDespawnError(FFIOption<NativeHostIdType>, RequestKey, FfiBlob),
 
     /// Cranium's answer to [`ApiInMsg::ContextFfiPreferences`]: what it will actually send.
     /// 
@@ -270,6 +270,7 @@ pub enum ApiOutMsg {
         mode: u16,
         supported_mask: u32,
     },
+
 }
 
 impl Display for ApiOutMsg {
@@ -278,13 +279,13 @@ impl Display for ApiOutMsg {
             Self::EntitySpawnError(id, rqkey, err) => {
                 f.write_str(&format!(
                     "EntitySpawnError(HostId: {:?}, RequestKey: {:?}, Error: '{}')",
-                    id, rqkey, unsafe { CStr::from_ptr(*err) }.to_string_lossy()
+                    id, rqkey, render_text(err)
                 ))
             },
             Self::EntityDespawnError(id, rqkey, err) => {
                 f.write_str(&format!(
                     "EntityDespawnError(HostId: {:?}, RequestKey: {:?}, Error: '{}')",
-                    id, rqkey, unsafe { CStr::from_ptr(*err) }.to_string_lossy()
+                    id, rqkey, render_text(err)
                 ))
             },
             Self::NoActionChosen { host_agent_id, request_key, comment } => {
@@ -292,10 +293,7 @@ impl Display for ApiOutMsg {
                     "NoActionChosen(HostId: {:?}, RequestKey: {:?}, Comment: '{}')",
                     host_agent_id, 
                     request_key, 
-                    match comment {
-                        FFIOption::Some(err) => unsafe { CStr::from_ptr(*err) }.to_str().unwrap_or_default(),
-                        FFIOption::None => "<none>"
-                    }
+                    render_text(comment)
                 ))
             },
             _ => f.write_str(&format!("{:?}", self)),
@@ -304,6 +302,22 @@ impl Display for ApiOutMsg {
 }
 
 
+
+/// Renders a text payload for logging without ever handing out a pointer.
+/// 
+/// Reading through the store means a message whose payload was already released renders as 
+/// `<released>`, instead of dereferencing memory `Display` has no way of knowing the host is done 
+/// with.
+fn render_text(blob: &FfiBlob) -> String {
+    if blob.is_none() {
+        return "<none>".to_string();
+    }
+
+    match crate::blob::BlobStore::with_bytes(blob.id, |bytes| String::from_utf8_lossy(bytes).into_owned()) {
+        Some(text) => text,
+        None => "<released>".to_string(),
+    }
+}
 
 /// This is an 'unbaked' ApiOutMsg that can be used in Messages, but requires FFI-zation. 
 /// Critically, this type is NOT repr(C) and is not trying to be. 
@@ -353,20 +367,7 @@ pub enum StagedApiOutMsg {
         mode: u16,
         supported_mask: u32,
     },
-}
 
-impl StagedApiOutMsg {
-    /// Retrieves a string FFI message from a variant (if applicable and present) 
-    /// for the purposes of stashing it into a resource until the consumer officially 
-    /// confirms it's been received.
-    pub fn get_message_for_stashing(&self) -> Option<(FFIIngestedString, RequestKey)> {
-        match self {
-            Self::NoActionChosen { host_agent_id: _, request_key, comment } => comment.as_ref().map(|s| (s.clone(), *request_key)),
-            Self::EntitySpawnError(_id, rqk, err) => Some((err.clone(), *rqk)),
-            Self::EntityDespawnError(_id, rqk, err) => Some((err.clone(), *rqk)),
-            _ => None,
-        }
-    }
 }
 
 impl Into<ApiOutMsg> for StagedApiOutMsg {
@@ -398,12 +399,11 @@ impl Into<ApiOutMsg> for StagedApiOutMsg {
                 ApiOutMsg::NoActionChosen { 
                     host_agent_id, 
                     request_key, 
+                    // Text travels as a payload like everything else, so the host releases it when 
+                    // it is done with it.
                     comment: match comment {
-                        Some(v) => FFIOption::Some(unsafe { 
-                            // SAFETY: We only ever call this with nul-terminated inputs.
-                            ffi_raw_string_from_str_unchecked(&v) 
-                        }),
-                        None => FFIOption::None
+                        Some(v) => crate::blob::BlobStore::store_text(&v).resolve(),
+                        None => FfiBlob::NONE
                     } 
                 }
             },
@@ -411,30 +411,134 @@ impl Into<ApiOutMsg> for StagedApiOutMsg {
                 ApiOutMsg::EntitySpawnSuccessful(id, request_key)
             },
             Self::EntitySpawnError(id, request_key, errmsg) => {
-                let ffi_string = unsafe { 
-                    // SAFETY: All call-sites generating the message pad the strings with NULs.
-                    ffi_raw_string_from_str_unchecked(&errmsg) 
-                };
                 ApiOutMsg::EntitySpawnError(
                     id, 
                     request_key, 
-                    ffi_string, 
+                    crate::blob::BlobStore::store_text(&errmsg).resolve(), 
                 )
             },
             Self::EntityDespawnSuccessful(id, request_key) => {
                 ApiOutMsg::EntityDespawnSuccessful(id, request_key)
             },
             Self::EntityDespawnError(id, request_key, errmsg) => {
-                let ffi_string = unsafe { 
-                    // SAFETY: All call-sites generating the message use a nul-terminated static str.
-                    ffi_raw_string_from_str_unchecked(&errmsg) 
-                };
                 ApiOutMsg::EntityDespawnError(
                     id, 
                     request_key, 
-                    ffi_string,
+                    crate::blob::BlobStore::store_text(&errmsg).resolve(),
                 )
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// See [`crate::blob::test_store_guard`]: every case here touches the process-wide store.
+    fn test_guard() -> cranium_core::bevy::platform::sync::MutexGuard<'static, ()> {
+        crate::blob::test_store_guard()
+    }
+
+    fn staged_spawn_error(host_id: u64, request_key: RequestKey, text: &str) -> StagedApiOutMsg {
+        // A caller may already have terminated its string; that terminator must not reach the host as
+        // part of the payload.
+        StagedApiOutMsg::EntitySpawnError(
+            NativeHostIdType::from(host_id),
+            request_key,
+            Arc::new(format!("{}\0", text)),
+        )
+    }
+
+    /// Text has to arrive as a payload the host releases, not as a pointer into an `Arc` whose 
+    /// lifetime the host has to guess.
+    #[test]
+    fn baked_text_arrives_as_a_releasable_payload() {
+        let _guard = test_guard();
+        crate::blob::BlobStore::clear();
+
+        let baked: ApiOutMsg = staged_spawn_error(7, 42, "Unknown type: DemoThing").into();
+
+        // Matched by reference: the message stays usable for the `Display` assertion below.
+        let ApiOutMsg::EntitySpawnError(host_id, request_key, blob) = &baked else {
+            panic!("expected an EntitySpawnError, got {:?}", baked);
+        };
+
+        assert!(matches!(host_id, NativeHostIdType::U64(7)), "got: {:?}", host_id);
+        assert_eq!(*request_key, 42);
+        assert!(blob.is_text(), "text carries BLOB_FORMAT_TEXT so a host can tell it apart");
+        assert!(!blob.is_none());
+        assert_eq!(
+            blob.len as usize, "Unknown type: DemoThing".len(),
+            "the message text is the payload; the NUL does not count"
+        );
+
+        // Readable while live, and Display agrees.
+        assert!(format!("{}", baked).contains("Unknown type: DemoThing"));
+
+        assert!(crate::blob::BlobStore::release(blob.id));
+    }
+
+    /// `Display` must never dereference a pointer the host may already have released. Reading through 
+    /// the store is what makes a stale message render instead of crashing.
+    #[test]
+    fn display_of_a_released_payload_is_honest_not_unsafe() {
+        let _guard = test_guard();
+        crate::blob::BlobStore::clear();
+
+        let baked: ApiOutMsg = staged_spawn_error(8, 43, "Payload was bad").into();
+
+        let ApiOutMsg::EntitySpawnError(_, _, blob) = baked else {
+            panic!("expected an EntitySpawnError");
+        };
+
+        assert!(crate::blob::BlobStore::release(blob.id));
+
+        let rendered = format!("{}", baked);
+        assert!(rendered.contains("<released>"), "got: {}", rendered);
+    }
+
+    /// Two messages that happen to carry the same `RequestKey` own independent payloads: neither can 
+    /// invalidate the other, and releasing one leaves the other readable.
+    #[test]
+    fn messages_sharing_a_request_key_have_independent_payloads() {
+        let _guard = test_guard();
+        crate::blob::BlobStore::clear();
+
+        let first: ApiOutMsg = staged_spawn_error(1, 0, "first failure").into();
+        let second: ApiOutMsg = staged_spawn_error(2, 0, "second failure").into();
+
+        let (ApiOutMsg::EntitySpawnError(_, _, first_blob), ApiOutMsg::EntitySpawnError(_, _, second_blob)) = (&first, &second) else {
+            panic!("expected two EntitySpawnErrors");
+        };
+
+        assert!(format!("{}", first).contains("first failure"), "the first message must still be readable");
+        assert!(format!("{}", second).contains("second failure"));
+
+        // Distinct handles, and neither release affects the other.
+        assert_ne!(first_blob.id, second_blob.id);
+        assert!(crate::blob::BlobStore::release(first_blob.id));
+        assert!(format!("{}", second).contains("second failure"));
+
+        assert!(crate::blob::BlobStore::release(second_blob.id));
+    }
+
+    #[test]
+    fn a_comment_less_no_action_chosen_carries_the_null_payload() {
+        let _guard = test_guard();
+        crate::blob::BlobStore::clear();
+
+        let baked: ApiOutMsg = StagedApiOutMsg::NoActionChosen {
+            host_agent_id: NativeHostIdType::from(9u64),
+            request_key: 44,
+            comment: None,
+        }.into();
+
+        let ApiOutMsg::NoActionChosen { comment, .. } = baked else {
+            panic!("expected a NoActionChosen");
+        };
+
+        assert!(comment.is_none(), "no comment means a null payload, not a dangling one");
+        assert!(format!("{}", baked).contains("Comment: '<none>'"));
     }
 }

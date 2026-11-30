@@ -7,7 +7,6 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use core::marker::PhantomData;
 
 use cranium_core::bevy::platform::collections::HashMap;
-use cranium_core::bevy::platform::collections::HashSet;
 use cranium_core::bevy::prelude::*;
 use crossbeam_channel;
 use cranium_ffi::{ApiInMsg, StagedApiOutMsg, HostIdType, NativeHostIdType};
@@ -96,13 +95,6 @@ impl<I: HostIdType + 'static + Into<NativeHostIdType> + cranium_ffi::HostIdRende
             host_id_to_key_map: HashMap::new(),
         };
         app.insert_resource(host_action_id_map);
-
-        // Stash for FFI-output Arc<String>s to avoid use-after-free by consumers or memleaking.
-        app.insert_resource(SentMessageStore { stash: HashMap::new(), insert_time: HashSet::new() });
-        
-        // Authomated cleanup for the FFI stash. 
-        // Cranium will not *guarantee* the FFI strings are valid past 1 hr from insertion.
-        app.add_systems(Last, stashed_message_housekeeping::<3600>);
 
         // Wire up the systems processing the channels.
         app.add_systems(PreUpdate, 

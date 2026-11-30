@@ -31,10 +31,15 @@ use cranium_core::bevy::reflect::{PartialReflect, TypeRegistry};
 
 /// The version of this crate's FFI surface (not the crate's semver).
 /// 
-/// Bump this whenever [`ApiOutMsg`](crate::ApiOutMsg) or a payload schema changes in a way that 
-/// would make an older consumer misparse. Hosts should compare it against the value baked into their
-/// bindings and refuse to load a library that disagrees, turning a class of silent data corruption 
-/// into a startup error.
+/// Bump this only when a change would break a consumer that *exists*. Cranium has not cut a tagged
+/// release yet, so the surface is still version 1 and evolves in place: there is no released ABI to
+/// stay compatible with, and a bump would invent a compatibility promise nobody is relying on.
+/// 
+/// Once there is a release, the rule becomes: any change that could make an older consumer misparse -
+/// a field type, a variant's shape, a payload schema - gets a bump and a changelog line, so a host can
+/// compare against the value its bindings were generated for and refuse to load a mismatch. That turns
+/// a class of silent data corruption into a startup error.
+/// 
 pub const CRANIUM_API_VERSION: u32 = 1;
 
 /// The wire version of the context payload schema. Stamped into every payload; independent of 
@@ -94,6 +99,14 @@ impl ContextFormat {
         mask
     }
 }
+
+/// Loosely, what kind of payload a blob holds.
+/// 
+/// Only meaningful for [`FfiBlob::format`]: context payloads use a [`ContextFormat`] tag (0-2, with 
+/// 0 being the default), and everything text-shaped uses this tag. Kept out of the `ContextFormat` 
+/// enum on purpose — text is not a `Context` encoding, and a host negotiating context formats should 
+/// not have to reason about it.
+pub const BLOB_FORMAT_TEXT: u16 = u16::MAX;
 
 /// Whether Cranium should serialize the `Context` at all.
 /// 
@@ -165,9 +178,13 @@ pub struct FfiBlob {
     /// Start of the payload bytes. Null when `id` is zero.
     pub ptr: *const u8,
     /// Length of the payload in bytes. Never assumed to be NUL-terminated: binary formats contain 
-    /// NUL bytes, which is exactly why the length is explicit.
+    /// NUL bytes, which is exactly why the length is explicit. Text blobs ([`BLOB_FORMAT_TEXT`]) 
+    /// *are* NUL-terminated as a convenience, with the terminator excluded from this length, so a 
+    /// C consumer may use either `%.*s` or a plain `%s`.
     pub len: u32,
-    /// [`ContextFormat`] tag, so the consumer never has to guess.
+    /// What kind of payload this is: a [`ContextFormat`] tag for serialized contexts, or 
+    /// [`BLOB_FORMAT_TEXT`] for outbound text. Decide how to read the bytes from this, not from the 
+    /// message variant: text can arrive in any message that has something to say.
     pub format: u16,
 }
 
@@ -182,6 +199,11 @@ impl FfiBlob {
 
     pub const fn is_none(&self) -> bool {
         self.id == 0
+    }
+
+    /// True if this blob carries text rather than a serialized `Context`.
+    pub const fn is_text(&self) -> bool {
+        self.format == BLOB_FORMAT_TEXT
     }
 }
 

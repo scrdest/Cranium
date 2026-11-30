@@ -5,7 +5,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 */
 use core::time::Duration;
 
-use cranium_core::bevy::platform::collections::{HashMap, HashSet};
+use cranium_core::bevy::platform::collections::HashMap;
 use cranium_core::bevy::platform::sync::Arc;
 use cranium_core::bevy::prelude::*;
 use cranium_core::bevy::{platform::sync::{OnceLock}};
@@ -213,18 +213,8 @@ pub(crate) fn process_input_messages(
 }
 
 
-/// Stashes Arc<T>'d FFI strings until the reader can confirm their receipt.
-#[derive(Resource)]
-pub(crate) struct SentMessageStore {
-    pub(crate) stash: HashMap<RequestKey, Arc<String>>,
-    pub(crate) insert_time: HashSet<(u64, RequestKey)>, 
-}
-
-
 pub(crate) fn process_queued_output_messages<const TIMEOUT_MILISECONDS: u64>(
     out_channel: ResMut<ApiOutputChannel>,
-    time: Res<Time<Real>>, 
-    mut string_stash: ResMut<SentMessageStore>,
     mut message_queue: MessageReader<QueuedApiOutMessage>, 
     mut blob_sweeper: ResMut<BlobSweepSchedule>,
 ) {
@@ -234,44 +224,6 @@ pub(crate) fn process_queued_output_messages<const TIMEOUT_MILISECONDS: u64>(
 
     for (queued_msg, msg_id) in message_queue.read_with_id() {
         let output_message = &queued_msg.0;
-
-        /* 
-           This is quite funky, so it deserves an explanation:
-           
-           We want to be able to send strings out to the C consumer world.
-           Therefore, we cannot drop Arcs of the strings until we know the 
-           DLL consumer no longer uses them.
-
-           Now, we could just leak the strings, but that would mean gradually 
-           polluting more and more of the host RAM with strings nobody needs.
-
-           Instead, we stash 'em in a Resource which holds an owned Arc<T> of 
-           these FFI strings, which prevents them from being dropped too early. 
-
-           HOWEVER, they still exist in something we can audit and clean up, 
-           either via a housekeeping/GC-type process, or by giving consumers an 
-           explicit 'hey I don't need this no more' DLL method.
-
-           Because we are using Arcs across the board, this also means any 
-           OTHER references to those strings (e.g. in Messages) remain valid 
-           until they are dropped there as well, so the consumer cannot mess up 
-           the memory that is still used by Cranium proper even if they wash their 
-           hands off of that string - that just means THEY no longer prevent the cleanup. 
-        */
-        match output_message.get_message_for_stashing() {
-            None => (),
-            Some((msgstring, request_key)) => {
-                string_stash.stash
-                .entry(request_key)
-                .insert(msgstring)
-                ;
-
-                // Track insertion time so that we can expire any super old keys. 
-                string_stash.insert_time
-                .insert((time.elapsed_wrapped().as_secs(), request_key))
-                ;
-            }
-        }
 
         let result = out_channel.sender.send_timeout(
             output_message.clone(), 
@@ -292,27 +244,6 @@ pub(crate) fn process_queued_output_messages<const TIMEOUT_MILISECONDS: u64>(
         }
     }
 }
-
-pub fn stashed_message_housekeeping<const MAX_STRING_AGE_SECONDS: u64>(
-    time: Res<Time<Real>>, 
-    mut string_stash: ResMut<SentMessageStore>,
-) {
-    let now = time.elapsed_wrapped().as_secs();
-
-    let removes: Vec<(u64, u64)> = string_stash.insert_time.iter().filter_map(|(ins_time, key)| {
-        let delta = now - ins_time;
-        match delta > MAX_STRING_AGE_SECONDS {
-            true => Some((ins_time.clone(), key.clone())),
-            false => None,
-        }
-    }).collect();
-
-    for (rem_time, rem_key) in removes {
-        string_stash.stash.remove(&rem_key);
-        string_stash.insert_time.remove(&(rem_time, rem_key));
-    }
-}
-
 
 /// This represents queueing up a HostMapped entity for (1) resolution & (2) removal. 
 /// 

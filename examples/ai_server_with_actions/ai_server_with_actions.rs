@@ -296,40 +296,83 @@ fn approach_action_handler(
 /// only valid until the release call. Forgetting the release does not crash anything, it just
 /// wastes memory until Cranium's sweep reclaims it a minute later.
 fn handle_message(msg: &ApiOutMsg) {
-    let ApiOutMsg::ActionChosen { 
-        host_agent_id, 
-        host_action_id, 
-        host_context, 
-        request_key 
-    } = msg else {
-        println!("Received a message: {}", msg);
-        return;
-    };
+    match msg {
+        ApiOutMsg::ActionChosen { 
+            host_agent_id, 
+            host_action_id, 
+            host_context, 
+            request_key 
+        } => {
+            println!(
+                "ActionChosen - agent: {:?}, action: {:?} (request_key: {:?})",
+                host_agent_id, host_action_id, request_key,
+            );
 
-    println!(
-        "ActionChosen - agent: {:?}, action: {:?} (request_key: {:?})",
-        host_agent_id, host_action_id, request_key,
-    );
+            if host_context.is_none() {
+                println!("  (no context payload attached)");
+                return;
+            }
 
-    if host_context.is_none() {
-        println!("  (no context payload attached)");
-        return;
-    }
+            // SAFETY: `ptr`/`len` describe a live buffer owned by Cranium, released below and not
+            // invalidated in between.
+            let bytes = unsafe { core::slice::from_raw_parts(host_context.ptr, host_context.len as usize) };
 
-    // SAFETY: `ptr`/`len` describe a live buffer owned by Cranium, released below and not
-    // invalidated in between.
-    let bytes = unsafe { core::slice::from_raw_parts(host_context.ptr, host_context.len as usize) };
+            match host_context.format {
+                // JSON is the only format this example decodes; we asked for it below.
+                0 => {
+                    println!("  context (JSON): {}", String::from_utf8_lossy(bytes));
+                    println!("  ^ 'target' is *our* id for the target entity, not a Cranium handle.");
+                }
+                other => println!("  context (format tag {}): {} bytes", other, bytes.len()),
+            }
 
-    match host_context.format {
-        // JSON is the only format this example decodes; we asked for it below.
-        0 => {
-            println!("  context (JSON): {}", String::from_utf8_lossy(bytes));
-            println!("  ^ 'target' is *our* id for the target entity, not a Cranium handle.");
+            release(*host_context);
         }
-        other => println!("  context (format tag {}): {} bytes", other, bytes.len()),
+
+        // Error text is a payload too, so it obeys the same lifetime rule as a context. There is no
+        // second convention to remember and nothing that expires behind your back.
+        ApiOutMsg::EntitySpawnError(host_id, request_key, text) => {
+            println!("EntitySpawnError - host id {:?} (request_key: {:?})", host_id, request_key);
+            print_text(text);
+        }
+
+        ApiOutMsg::EntityDespawnError(host_id, request_key, text) => {
+            println!("EntityDespawnError - host id {:?} (request_key: {:?})", host_id, request_key);
+            print_text(text);
+        }
+
+        ApiOutMsg::NoActionChosen { host_agent_id, request_key, comment } => {
+            println!("NoActionChosen - agent {:?} (request_key: {:?})", host_agent_id, request_key);
+            print_text(comment);
+        }
+
+        other => println!("Received a message: {}", other),
+    }
+}
+
+/// Reads and releases a text payload.
+/// 
+/// Text is NUL-terminated as a convenience, so a C host may use it as a plain string; the length is
+/// still authoritative, and it does not count the terminator.
+fn print_text(blob: &cranium_ffi::FfiBlob) {
+    if blob.is_none() {
+        println!("  (no text attached)");
+        return;
     }
 
-    cranium_ffi::BlobStore::release(host_context.id);
+    // SAFETY: as above - live until released, and released right here.
+    let bytes = unsafe { core::slice::from_raw_parts(blob.ptr, blob.len as usize) };
+
+    println!("  {}", String::from_utf8_lossy(bytes));
+
+    release(*blob);
+}
+
+fn release(blob: cranium_ffi::FfiBlob) {
+    if !cranium_ffi::BlobStore::release(blob.id) {
+        // Already swept, or already released. Not an error - just nothing left to free.
+        println!("  (payload was already gone)");
+    }
 }
 
 fn spawn_demo_entity(host_id: u64, components: &str, request_key: RequestKey) {
@@ -376,6 +419,10 @@ fn main() {
         cranium_ffi::ContextFormat::supported_mask()
     );
 
+    // Preallocate the payload table for our concurrency ceiling, so minting never reallocates while 
+    // the server runs. The table grows on demand otherwise; 56 bytes per slot means this is ~55 KB.
+    cranium_ffi::BlobStore::reserve(1_024);
+
     // Start the server on its own thread; it runs its own Bevy schedule entirely.
     let server = thread::spawn(|| {
         cranium_api::autorun(create_server_app());
@@ -419,6 +466,15 @@ fn main() {
             "DemoPosition": {"x": 100.0, "y": 100.0}
         }"#,
         2,
+    );
+
+    // Deliberately wrong: no such type is registered on the server, so this comes back as an
+    // `EntitySpawnError` carrying a text payload. Errors travel as payloads too.
+    println!("Spawning an entity with an unregistered component type, to show the error path...");
+    spawn_demo_entity(
+        6,
+        r#"{"DemoThingThatDoesNotExist": {}}"#,
+        3,
     );
 
     // Wait for both spawns to be confirmed. A real host would wait for its own ids rather than

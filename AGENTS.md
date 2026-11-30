@@ -1,0 +1,403 @@
+# AGENTS.md — Cranium (`cranium`)
+
+> Working notes for coding agents and future contributors. This file exists so that
+> nobody has to re-derive the architecture from scratch. It is descriptive, not a
+> spec: when this file and the source disagree, **the source wins** — then fix this file.
+
+Verified against commit `4bc0652` (branch `feature/pluginize-actiontrackers`), v0.3.0,
+July 2025→Nov 2026 vintage. Bevy `>=0.19,<0.20`, edition 2024.
+
+---
+
+## 0. TL;DR
+
+- `Cranium` is an **advanced game-AI** library, built on Bevy ECS but usable outside it.
+  Its primary algorithm is **utility AI ("Infinite Axis Utility System")** — the AI scores
+  candidate `Action`s and picks the highest — but IAUS is the core, *not* the boundary of the
+  library. GOAP planners and similar paradigms are expected to land alongside it as sidecars.
+- **6 crates**: `cranium` (umbrella) → `cranium-core` (engine) + `cranium-bevy-plugin`,
+  `-actionset-loader`, `-api` (AI-Server/FFI), `-ffi` (shared FFI types), `-test-plugin`.
+- The hot path is `crates/core/src/decision_loop.rs::decision_engine`. Read that first.
+- Two integration modes: **Native AI** (`CraniumPlugin` inside your app) and **AI Server**
+  (separate app + C DLL/`cdylib`, so non-Rust hosts can use it).
+- `_localdocs/` is the author's private journal (**gitignored**) and contains the most
+  honest statement of intent and TODO state in the project. Read it, don't commit to it.
+- There is also a **Knowledge Base** copy of this project somewhere; it is known to go
+  stale in places. **Trust the working tree over the KB.**
+
+---
+
+## 1. What this project is
+
+An opinionated, modular, `no_std`-friendly (given `alloc`), data-driven Rust library for
+advanced game AI. It is in part a port of the author's earlier AI library in another
+language, which ended up needing a GOAP planner for the rare cases utility scoring could
+not express — hence the deliberate framing. **Treat IAUS Utility as the primary algorithm,
+not as the limit of what belongs here.** New AI machinery (GOAP planners being the named
+next candidate) is meant to plug in as an additive sidecar around the same registries and
+schedule stages, rather than replacing the decision loop.
+
+Actions, their contexts (targets), the Considerations that score them, and the Curves that
+shape those scores are all identified by **string keys** and resolved at runtime from
+registries, so AI definitions can live in JSON/YAML/RON/TOML assets edited by designers and
+modders without recompiling.
+
+Core loop, in the author's words: gather candidate Actions → score each → pick highest →
+dispatch to user code. The user's game code is reached through registered `ActionHandler`
+callbacks, so Cranium never dictates how movement/combat is implemented.
+
+Authoritative prose docs already in-repo: `README.md` (long, includes a full walkthrough),
+`GLOSSARY.md` (concept definitions, read this for vocabulary), `MODULES.md` (crate summaries).
+`README.md` is also `#![doc = include_str!]`'d as the crate docs, but **`doctest = false`**
+in the root `Cargo.toml`, so its code samples are *not* compile-checked and do drift.
+
+---
+
+## 2. Environment & verified commands
+
+Platform here: Windows 10, Git-Bash-ish shell (coreutils emulation) on PowerShell.
+Toolchain: `cargo`/`rustc` 1.98.1. `test_config.toml` pins lld/clang linkers.
+
+```sh
+cargo check --workspace --all-targets     # fast feedback; ~1s warm, long cold. Exit 0, warnings only.
+cargo test -p cranium-core --lib          # 20 tests: ReflectMap + persistence + one events test. All pass.
+cargo build -p cranium-api                # REQUIRED to produce cranium_api.dll/.so for the AI-Server example
+cargo run --example e2e                   # end-to-end native-AI demo; exits on its own (~10s trailing sleep)
+cargo run --example ai_server             # AI-Server demo (transport only); ~3 min by design (heartbeat timeout)
+cargo run --example ai_server_with_actions # AI-Server demo with a real ActionSet; exits in ~2s, no DLL needed
+```
+
+Full CI recipe (`.github/workflows/rust.yml`), which is *not* the same as local `cargo test`:
+
+```sh
+cargo build --workspace --verbose
+cargo build -p cranium-api --verbose      # separate step: normal build does not emit the cdylib
+RUSTFLAGS="-L target/debug -L target/debug/deps" \
+  cargo test --workspace --verbose --no-fail-fast --config ./test_config.toml
+```
+
+The `RUSTFLAGS` are load-bearing: `examples/ai_server/ai_server.rs` has `#[link(name = ...)]`
+against the built `cranium_api` dylib, so a bare `cargo test --workspace` can fail to link.
+
+Practical notes:
+- **Cold builds are slow** (a full Bevy debug build; the core test binary took ~10 min cold
+  here). Don't assume a hang — poll the process. Warm `cargo check` is ~1s.
+- `cargo clippy` is *installed* in CI but never actually run. `rustfmt` is default-style
+  (no `rustfmt.toml` in repo).
+- The shell mangles ANSI: `ls -la` and `git log` emit escape codes. Prefer
+  `git --no-pager ...`, and prefer tool-level file listing / a small Python script over
+  shell globbing when you need a file inventory.
+- CI only triggers on `master` pushes/PRs. Local feature-flag combinations are *not*
+  exhaustively checked anywhere; a change that compiles on default features may break
+  `--no-default-features`.
+
+---
+
+## 3. Repository layout
+
+```
+Cargo.toml                 workspace root + `cranium` umbrella crate + feature matrix + [[example]]s
+test_config.toml           CARGO config (linker flags) — not a Cranium config, despite the name
+README.md GLOSSARY.md MODULES.md LICENSE.md
+src/lib.rs                 umbrella re-exports + `prelude`
+examples/e2e/e2e.rs        native-AI end-to-end demo (Tracker-backed ticking action)
+examples/ai_server/        AI-Server demo, SCOPE = transport only: raw `extern "C"` bindings, no rlib shortcuts
+examples/ai_server_with_actions/
+                           AI-Server demo, SCOPE = the full loop (ActionSet -> decision -> ActionChosen +
+                           decoded Context payload). Links Cranium in-process (registrations are Rust).
+                           Examples that outgrow their scope get forked, not extended.
+crates/…                   the six crates below
+_localdocs/                GITIGNORED journal: _notes.txt, _todos.txt, strategic_checklist.txt,
+                           0.3.0-release-notes.txt, file_reference.txt (stale — predates refactors)
+```
+
+### `crates/core/` — the engine (`cranium-core`, `#![no_std]` + `alloc`)
+
+| File | Contents |
+|---|---|
+| `lib.rs` | module list only. `brain`, `memories`, `senses` are **commented out** (`senses.rs` still on disk, orphaned). Re-exports `bevy` itself as `cranium::bevy`. |
+| `decision_loop.rs` | **the engine.** `decision_engine()` + `run_decision_for_request()`, `consideration_adjustment()`, `DecisionEngineConfig`, dispatch bridges. |
+| `actions.rs` | `Action`, `ScoredAction`, `ActionTemplate`, `ActionPickCallback`, `ActionHandlerKeyToSystemMap`, `ActionHandlerPlugin`, `ActionTriggerEvent` guardrail trait. |
+| `actionset.rs` | `ActionSet` (runtime, `Arc`'d templates) ⇄ `ActionSetRaw` (serde mirror, `serde(from/into)`). |
+| `considerations.rs` | `ConsiderationData` (per-action spec), `ConsiderationInputs/Outputs`, `ConsiderationSystem` trait, registry + `register_consideration`, reinit. |
+| `context_fetchers.rs` | mirror of the above for CFs: `ContextFetcherInputs/Outputs`, registry, reinit. |
+| `context.rs` | `Context` = `{ map: ReflectMap }`. Doc comment is the best explanation of the "nouns" idea. |
+| `curves.rs` | ~1100 lines. `UtilityCurve` trait (`sample_safe`), combinators, all Bevy `math::curve` impls, `SupportedUtilityCurve`, name resolution, `UtilityCurveRegistry`. |
+| `reflectmap/` | `ReflectMap` — heterogeneously-typed hashmap. `runtime.rs` (type + trait), `registry.rs`, `markers/` (built-ins, opt-in generic markers, plugin), `persistence/` (capture/rehydrate, feature-gated). |
+| `action_runtime.rs` | `ActionTracker*` component bundle, spawn/despawn observers, `ActionTrackerSpawnConfig(+Builder)`, `UserDefaultActionTrackerSpawnConfig`, `TickBasedActionTrackerPlugin`. |
+| `action_state.rs` | `ActionState` enum + transitions, `AiActionStateChangeRequest` (Message) / `AiActionStateChange` (EntityEvent), `ActionStateUpdatesPlugin`. |
+| `events.rs` | `AiActionPickedPayload/Event/Message`, `AiDecisionRequested(+Message)`, `AiActionDispatchToUserCode`, `NoDecisionMessage`, decision-request buffering + dedup. |
+| `smart_object.rs` | `ActionSetStore` (Resource, name→ActionSet) and `SmartObjects` (Component, list of keys). Design rationale in comments — worth reading. |
+| `lods.rs` | LOD levels + `AILevelOfDetail` component. |
+| `schedule.rs` | `CraniumSet` stage enum + opaque host-facing `CraniumAiStartupStage`/`CraniumAiUpdateStage`. |
+| `reinit.rs` | archetype-generation tracking + `reinit_registries()` (see landmines: likely unused). |
+| `pawn.rs` | `Pawn(Option<Entity>)`, `PawnRef`. |
+| `types.rs` | All type aliases (`CraniumList`, `CraniumKvMap`, `CraniumRwLock`, `ActionScore`, …) + `std`/`nostd` split. **Change container types here, nowhere else.** |
+| `identifiers.rs` | `ContextFetcherIdentifier`, `CurveIdentifier`, `ConsiderationIdentifier` newtypes. |
+| `thread_safe_wrapper.rs` | `ThreadSafeRef<T>` (private module; re-exported via `types`). |
+| `errors.rs` | `NoCurveMatchStrategy(+Config)`, `CurveResolverFn`. |
+
+### Rest of the workspace
+
+- **`crates/bevy_plugin/src/ai_plugin.rs`** — `CraniumPlugin` + `CraniumPluginBuilder`. Composes
+  the core plugins, initialises resources, registers messages/observers, wires the schedule,
+  and selects exactly one dispatch backend. Default = ActionTracker backend.
+- **`crates/actionset_loader/src/loader.rs`** — `ActionSetLoaderBackend` trait + one impl per
+  format (json/toml/yaml/ron/cbor/msgpack/postcard), generic `ActionSetLoader<B>: AssetLoader`,
+  `ActionSetAssetPlugin<B>`, and `LoadActionSetRequest` / `ActionSetLoaded` /
+  `ActionSetLoadingTimeout` events with a 2s timeout poll in `First`.
+  `test_assets/simpleagent.{json,ron,yaml}` are the canonical serialized-format examples.
+- **`crates/cranium_api/`** — AI-Server mode.
+  - `api.rs`: `create_app`/`configure_for_autorun`/`create_and_autorun`, `request_spawn(_batch)`,
+    `request_despawn(_batch)`, `request_decision`, `shutdown`, `write_ping`, `await_message`,
+    and the `#[unsafe(no_mangle)] extern "C"` exports. A macro generates the
+    `_u64/_u32/_i64/_i32` variants of each.
+  - `channels.rs`: `IN_CHANNEL`/`OUT_CHANNEL` `OnceLock`s, `ApiInputChannel`/`ApiOutputChannel`
+    resources, `process_input_messages`, `HostActionIdMap`, decision output/failure handlers,
+    clog detection, `BlobSweepSchedule` (payload backstop: 60 s deadline, checked every 10 s).
+  - `spawn.rs`: host-Id→Entity upsert/despawn pipelines. **Components arrive as JSON and are
+    deserialized through the Bevy `AppTypeRegistry`** using code lifted from Bevy's BRP
+    (`TypedReflectDeserializer` + `insert_reflect`). Same host id ⇒ update, else spawn.
+  - `heartbeat.rs`: `AutoRunHeartbeatPlugin`; server self-terminates if the host goes quiet.
+  - `plugin.rs`: `ApiChannelsPlugin<I>`; wires all of the above into an App.
+- **`crates/cranium_ffi/`** — `ApiInMsg`, `ApiOutMsg` (`repr(C)`), `StagedApiOutMsg` (pre-FFI),
+  `EntityOperation`, `FFIOption<T>`, `FFIRawString`, `HostIdType`/`TrivialHostIdType`/
+  `NativeHostIdType`, `HostMapped<T>` component. `ffi_trait.rs` for reading FFI input safely.
+  `blob.rs` is the `BlobStore` that keeps every outbound payload alive (contexts *and* text);
+  `context.rs` holds the wire types (`FfiBlob`, `BlobHandle`, `ContextFormat`, `BLOB_FORMAT_TEXT`,
+  `CRANIUM_API_VERSION`).
+- **`crates/test_plugin/`** — `CraniumTestPlugin`: MinimalPlugins + 200ms loop + exit-on-finish
+  (`DespawnedAnyActionTrackers` + `exit_on_finish_all_tasks`). For the library's own tests.
+
+---
+
+## 4. Runtime architecture (what happens each tick)
+
+Everything is ordered by `schedule::CraniumSet` inside `FixedUpdate`:
+`Preflights → Request → Process → Dispatch → Maintain` (plus `AiInit` in `Startup`).
+Hosts are only supposed to order against the opaque wrapper sets.
+
+1. **Preflights** — `reinit_cf_queries` / `reinit_consideration_queries` call
+   `System::initialize(world)` on every registered CF/Consideration, gated by
+   `reinit::world_structure_changed` (compares `world.archetypes().generation()` to
+   `CraniumWorldStructureVersion`). This is what keeps cached query state valid as
+   archetypes are created.
+2. **Request** — `drain_decision_requests_into_buffer` moves `AiDecisionRequestedMessage`s
+   into `AiDecisionRequestsBuffer`, **deduplicating on `(Entity, Pawn)`** within a tick, and
+   stamps `LastAiDecisionRequested`. (The `AiDecisionRequested` EntityEvent is only a
+   compat bridge: `bridge_decision_request_event`.)
+3. **Process** — `decision_loop::decision_engine`. Takes `&World` + `ParallelCommands`, and
+   `par_splat_map`s over requests when `ComputeTaskPool` exists, else runs sequentially.
+   Per request: verify it's an `AIController` → check LOD (`is_inactive`) → read `Pawn` →
+   gather `SmartObjects.actionset_refs` → `ActionSetStore.map_by_name` → for each template:
+   LOD-range filter (`is_within_lod_range`) → run the ContextFetcher → for each Context score
+   each Consideration with earl-outs (score 0 ⇒ drop context; score below current best ⇒ drop),
+   rescale raw→unit via `min`/`max`, `curve.sample_safe`, multiply into running product, then
+   `consideration_adjustment()` (Dave Mark/Mike Lewis multi-Consideration compensation),
+   ×`priority`, keep global best. Emits `AiActionPickedEvent` and/or `AiActionPickedMessage`,
+   or `NoDecisionMessage` on any failure path.
+4. **Dispatch** — one of three **mutually exclusive** backends (see landmines):
+   simple-observer, simple-message, or ActionTracker (default). All end in
+   `handle_dispatch_to_user_actions`, which resolves `action_key` → `ActionPickCallback` and
+   calls it with `(ai, Option<pawn>, ctx)` + `Commands`.
+5. **Maintain** — buffer cleanup; `actiontracker_done_cleanup_system` despawns terminal trackers.
+
+Scoring model, for the record: `ActionScore` is `f32`; Consideration scores live on `[0,1]`;
+an Action's score is the product of its Consideration scores (clamped at 0 ⇒ eliminated),
+then the compensation bonus, then ×`priority`. Priority therefore acts as a *ceiling*:
+priority 1 can never score above 1.0, which is what makes the early-out in the loop sound.
+
+---
+
+## 5. Core data model
+
+- **`Context`** — `{ map: ReflectMap }`. A `ReflectMap` is `HashMap<(type_marker, slot_key),
+  Box<dyn Reflect>>`; the two-part key means one slot name can hold *union variants* under
+  different markers. Access with turbofish: `ctx.map.get::<EntityMarker>("targ".into())`.
+  New storable types need a `ReflectMapTypeMarker` impl (`type Value`, `const NAME`) and
+  `app.register_map_marker::<M>()`.
+- **`ActionTemplate`** — `{ name, context_fetcher_name, considerations: Vec<ConsiderationData>,
+  priority, action_key, lod_min, lod_max }`. `Eq`/`Hash` are **only** `(name, action_key)`.
+- **`ActionSet`/`ActionSetRaw`** — bundles of templates; the only serde-able form is `Raw`.
+  Serde field renames matter for the asset format: `context_fetcher_name` ⇒ `context_fetcher`,
+  `consideration_name` ⇒ `consideration`, `curve_name` ⇒ `curve`.
+- **`ConsiderationData`** — `{ consideration_name, curve_name, min, max }`.
+- **`SmartObjects`** (Component) holds `Arc`'d *keys* into **`ActionSetStore`** (Resource) —
+  never the sets themselves, because sets are hot-reloadable assets.
+- **`Pawn`** (Component) links an `AIController` entity to what it drives.
+
+---
+
+## 6. Extension points (the four things users register)
+
+```rust
+app.register_context_fetcher(fn, "mycode::cf");
+app.register_consideration(fn, "mycode::cons");
+app.register_action_handler(fn, "mycode::action_key");
+app.register_utility_curve(curve, "mycode::curve");
+app.register_map_marker::<MyMarker>();
+```
+
+- CFs/Considerations are **read-only Bevy systems** with a mandatory `In<…>` first param
+  (`ContextFetcherInputs` = `(AiEntity, Option<PawnEntity>)`,
+  `ConsiderationInputs` = `(AiEntity, Option<PawnEntity>, ActionContextRef)`).
+- CFs return `ContextFetcherOutputs` (a list of `ThreadSafeRef<Context>`);
+  Considerations return `Option<ActionScore>` where `None` = "nonfatal, treat as 0".
+- ActionHandlers are plain `FnMut((ai, pawn, ctx), Commands)` wrapped in `ActionPickCallback`
+  and stored in a `Resource` registry — *not* systems.  Reason (from the journal): Bevy events
+  require `Sized`, so you cannot build a type-erased per-action trigger; boxed `FnMut`
+  callbacks sidestep the whole problem.
+- Namespacing keys (`"mycode::"`) is convention, not enforcement. Collisions warn and the
+  **last registration wins** everywhere.
+
+---
+
+## 7. Conventions to match when editing
+
+- 4-space indent, CRLF line endings, no tabs, file ends with a newline.
+- **Every** file opens with the MPL-2.0 comment header, byte-exact — note the trailing space
+  on each line, including the `/* ` opener. Copy it from any existing file rather than
+  retyping it. Two placement rules are in use, and the split is consistent:
+  - file opens with a `//!` module doc → header sits directly against the doc, no blank line;
+  - file opens with code (`use …`, `pub mod …`) → one blank line after the header.
+- All crates are `#![no_std]`; reach for `bevy::platform::prelude::*` / `bevy::platform::sync`
+  and the `CraniumList`/`CraniumKvMap`/`CraniumRwLock` aliases rather than `std::`.
+- Every log call is individually feature-gated:
+  `#[cfg(feature = "logging")] bevy::log::debug!(...)`.
+- **Redundant struct field init is deliberate house style**: `Self { name: name, min: min, … }`.
+  Don't "modernise" it into shorthand in diffs.
+- Doc comments carry the *why* (long rationale paragraphs, `NOTE:` / `SAFETY:` / `TODO:`
+  markers, lowercase `todo:` inline). Comments explain design tradeoffs, not mechanics.
+  When changing behaviour, update the doc comment in the same hunk.
+- Unsafe is used sparingly and always with a `// SAFETY:` justification
+  (e.g. `world.as_unsafe_world_cell()` in reinit, `CStr::from_ptr` in FFI ingress).
+- Public API surface should stay Dyn-safe-friendly and `no_std`-compatible; the library
+  reserves the right to swap backing types behind the aliases in `types.rs`.
+- Semver: pre-1.0, so interfaces move. Comments explicitly flag which interface changes
+  would be considered breaking.
+
+---
+
+## 8. Landmines & known sharp edges
+
+Verified observations — treat as the "don't step here" list:
+
+1. **Contexts are not FFI-safe yet, and this is active work.** Switching `Context` to
+   `ReflectMap` put a `HashMap` inside `ApiOutMsg::ActionChosen`, so `cargo check` warns
+   `extern block uses type HashMap<...>, which is not FFI-safe` in `examples/ai_server`.
+   `ReflectMap` has `#[repr(C)]` but that does nothing for a `HashMap` field. Last journal
+   entry: *"Still need to make Contexts FFI-safe!"* Don't be surprised by these warnings;
+   do fix them properly if asked.
+2. **`CraniumPlugin` does NOT add `BasicReflectTypemarkersPlugin`.** The built-in markers
+   (`Cranium*Marker` for ints/floats/bool/`()`/`String`/`Cow<str>`/`Entity`) plus
+   `CraniumKvMapMarker<K,V>` opt-ins must be registered by the app itself, or `ReflectMap`
+   persistence will fail to rehydrate. `e2e.rs` shows the pattern.
+3. **`EntityMarker` is registered by default, and is a persistence footgun.** `ReflectMap`s
+   can be serialized and deserialized, but an `Entity` handle stored in one will not mean the
+   same thing after a reload (if it resolves at all). Prefer your own application-level ID
+   type for any slot you intend to save.
+4. **Dispatch backends are mutually exclusive.** `CraniumPluginBuilder::build()` returns
+   `Err(MutuallyExclusiveConfigOptions)` if >1 is enabled, and only *warns* if 0 are enabled
+   (fine if you have custom dispatch, otherwise Cranium burns CPU and never calls you).
+5. **Channel statics are `OnceLock` and `.set()` panics** if a second `ApiChannelsPlugin` is
+   added ("…already initialized (somehow)!"), and `OUT_CHANNEL` also sends `CraniumStarted`
+   eagerly. One AI Server per process.
+6. **`NoDecisionMessage.comment` must be a NUL-terminated `&'static str`** (literally ends in
+   `\0`); it's handed to FFI. Same for error strings queued toward `ApiOutMsg`. Missing NULs
+   are a panic/soundness hazard, not a cosmetic bug.
+7. **`decision_engine` takes `&World`**, so it cannot hold a `MessageReader` (readers need
+   `&mut`). That's why requests are drained into `AiDecisionRequestsBuffer` in a separate
+   system. And the whole engine is gated on
+   `run_if(resource_changed::<LastAiDecisionRequested>)` — touch that resource or nothing runs.
+8. **Query reinit is mandatory after archetype creation.** Systems are stored as
+   `Arc<RwLock<dyn …>>` and re-`initialize()`d when `world.archetypes().generation()` changes.
+   `reinit.rs` contains a consolidated `reinit_registries()` that appears **unused**; the live
+   logic is duplicated in `context_fetchers.rs` and `considerations.rs`. If you touch this,
+   consolidate rather than triplicate.
+9. **Root feature flags don't forward to sub-crates.** `cranium`'s `bevy_plugin` feature
+   enables `cranium-bevy-plugin` but not its `logging`/`std`/`nostd_support`; and
+   `cranium-bevy-plugin` depends on `cranium-core` with **default features on**, so the
+   `no_std` story leaks here. Also, root `ai_server` doesn't enable
+   `cranium-bevy-plugin/ai_server`, which makes the `RemotePlugin` branch in `ai_plugin.rs`
+   look unreachable from the umbrella crate — verify before relying on it.
+10. **`_localdocs/` is gitignored** — journal entries will not appear in PRs. Don't put
+    anything load-bearing there; put it in `README`/`GLOSSARY`/this file instead.
+11. `file_reference.txt` in `_localdocs` is stale (describes `arg_values.rs`,
+    `utility_concepts.rs`, `type_registry.rs` — none of which still exist).
+12. `examples/e2e` deliberately sleeps 10s before exiting so one-off terminal users can read
+    the logs. That's not a hang.
+13. `senses.rs` exists but is not in the module tree; `senses`/`brain`/`memories` are planned.
+14. **`SmartObjects` cannot arrive in a spawn payload.** It wraps `ThreadSafeRef` (`Arc`), which has no
+    `ReflectDeserialize`, so a host declaring "this is an agent" needs a plain component that
+    server-side glue (`On<Add, T>` observer) turns into `SmartObjects`. Verified: reflect-only structs
+    (`#[derive(Component, Reflect)]` + `#[reflect(Component)]`, all primitive fields) DO deserialize
+    from a spawn payload — no serde derives required.
+15. **`ActionChosen` is unreachable unless the host registers action ids.** `decision_output_handler`
+    bails when `HostActionIdMap` has no entry for the picked key, and nothing populated that map until
+    `ApiInMsg::RegisterHostActionId` is received. Rust hosts call
+    `cranium_api::register_host_action_id`; C hosts call `cranium_register_host_action_{u64,u32,i64,i32}`.
+16. **`request_spawn`, `register_host_action_id` and friends return `true` even when `IN_CHANNEL` is
+    unset** (`.is_none()` on a flattened `Option`) — a pre-existing wart. `write_context_ffi_preferences`
+    is the one that reports `false` honestly. Do not use these return values as a "server is up" signal.
+17. **In-process hosts must poll for `ApiOutMsg::CraniumStarted` with a real deadline.** A server on
+    another thread has no other way to announce that its channels exist, and
+    `try_get_message_with_timeout` returns `None` *immediately* (not after the timeout) while
+    `OUT_CHANNEL` is unset — a naive poll loop spins and exits in microseconds, killing the server
+    thread mid-`create_app()`.
+18. **Blob handles are `(claim << CLAIM_BITS) | slot_index`.** The index half is a slot number and
+    is reused constantly; the claim half is a tag from one store-wide counter, so no two issuances
+    share a tag. Slots are recycled through a free list, so the index space tracks *peak concurrent*
+    payloads rather than total allocations. Because a tag names exactly one issuance, `resolve` is an
+    identity check: a handle from any earlier occupant of a recycled slot fails it. `CLAIM_BITS` is 44
+    (20 index bits, ~1.05e6 concurrent payloads; ~1.8e13 claims before the counter comes round again,
+    i.e. decades at any plausible rate) and is a plain const - the counter is a `u64`, so nothing else
+    assumes a width. **Nothing invalidates in bulk:** a handle dies only when it is released or when
+    the backstop sweeps its payload, so a freshly minted handle can never be collateral damage of
+    another claim. The slot table is a `Vec` grown on demand to peak concurrency; `BlobStore::reserve(n)`
+    preallocates it for `n` concurrent payloads (56 B/slot) when steady-state reallocation is not wanted.
+    The layout is internal: hosts still see an opaque `u64`.
+19. **Outbound text is a payload too.** `NoActionChosen.comment`, `EntitySpawnError` and
+    `EntityDespawnError` carry an `FfiBlob` with `format == BLOB_FORMAT_TEXT` (`0xFFFF`). Those bytes
+    are NUL-terminated for `%s` convenience, but `len` excludes the terminator. There is exactly one
+    lifetime rule for everything Cranium hands out - release the handle - and payloads are independent
+    of each other, including across messages that share a `RequestKey`. `Display for ApiOutMsg` reads
+    through the store and renders `<released>` for a dead payload.
+20. **`BlobStore` is a process-wide singleton.** Tests that mutate it must hold
+    `cranium_ffi::blob::test_store_guard()` (shared crate-wide, `#[cfg(test)]`) or they clear each
+    other's fixtures under the parallel runner. `Entry::len` is *not* always `bytes.len()` (text keeps
+    a NUL past the payload) - slice with `len` or the terminator leaks into the host's data.
+
+---
+
+## 9. Open work / in-flight threads
+
+From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branch state:
+
+- **Context/FFI-safety** (current branch `feature/pluginize-actiontrackers` is the tail end of
+  the Context→ReflectMap refactor). Next: make `Context` FFI-safe for `ActionChosen`.
+- **GOAP planners as a sidecar to IAUS.** This is the stated reason the library is framed as
+  general "advanced AI" rather than "a utility-AI library". Not started; expect *new* modules
+  wired into the existing registries/schedule, not a rewrite of `decision_loop.rs`.
+- Rename `Actions` → `ActionIntents` to separate the concept (journal, Oct 2026).
+- `ApiOutMsg::ActionChosen` still carries a `// TODO: review` on `host_action_id`.
+- Tests for Considerations/CFs against a real World; "check World queries work for everything".
+- Parallelism and allocation trimming: replace `.clone()`/`.to_owned()` with registry lookups;
+  consider `Smallvec` and `triomphe::Arc`.
+- OnceCell the non-const curves; a Godot integration crate; a "playable" demo.
+- Re-enable the Senses system(s) — called out in the 0.3.0 release notes as the next big
+  backend feature.
+
+---
+
+## 10. Where to look first
+
+| I need to… | Go to |
+|---|---|
+| Understand scoring | `decision_loop.rs` (`run_decision_for_request`) + `GLOSSARY.md` |
+| Add a built-in Curve | `curves.rs` (`SupportedUtilityCurve` variant → `resolve_curve_from_name` arm) |
+| Change the asset format | `actions.rs` (`ActionTemplate` serde renames) + `considerations.rs` (`ConsiderationData`) |
+| Debug "my Consideration never runs" | `reinit.rs` / `*_queries` reinit, then `CraniumSet` ordering |
+| Debug "nothing got dispatched" | `bevy_plugin/src/ai_plugin.rs` backend selection, then `handle_dispatch_to_user_actions` |
+| Touch the DLL surface | `cranium_api/src/api.rs` (exports) + `cranium_ffi/src/types.rs` (wire types) |
+| Understand host↔AI entity identity | `cranium_ffi/src/host_id.rs` (`HostMapped`) + `cranium_api/src/channels.rs` (registries) |
+| See a working example of everything | `examples/e2e/e2e.rs` |
