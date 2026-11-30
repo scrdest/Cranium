@@ -17,7 +17,7 @@ use crate::context_fetchers::{ContextFetcherKeyToSystemMap};
 use crate::considerations::{ConsiderationKeyToSystemMap};
 use crate::curves::{SupportedUtilityCurve, UtilityCurve, UtilityCurveRegistry, resolve_curve_from_name};
 use crate::errors::NoCurveMatchStrategyConfig;
-use crate::events::{AiActionPickedEvent, AiActionPickedMessage, AiActionPickedPayload, AiDecisionRequestedMessage, NoDecisionMessage};
+use crate::events::{AiActionPickedEvent, AiActionPickedMessage, AiActionPickedPayload, AiDecisionRequestedMessage, AiDecisionRequestsBuffer, NoDecisionMessage};
 use crate::lods::{AILevelOfDetail};
 use crate::pawn::Pawn;
 use crate::smart_object::ActionSetStore;
@@ -29,14 +29,76 @@ use crate::types::{self, ActionContextRef, ActionScore, ActionTemplateRef};
 pub struct DecisionEngineConfig {
     write_picked_message: bool,
     emit_picked_event: bool,
+
+    /// Maximum number of decision requests to score per tick.
+    /// 
+    /// `None` (the default) means no cap: every request pending on a tick is processed on that
+    /// tick. Setting a budget spreads a spike across several ticks instead of blowing the frame, at
+    /// the cost of latency - and of eventually overflowing the deferred queue, which is sized by
+    /// [`set_deferred_capacity`](Self::set_deferred_capacity).
+    max_decisions_per_tick: Option<usize>,
+
+    /// How many unprocessed requests the deferred (carry-over) queue may hold.
+    /// 
+    /// Only meaningful alongside a decision budget: with no budget nothing is ever deferred.
+    /// It is always at least one tick's budget, since a queue that cannot hold one tick's leftovers
+    /// could not hold anything at all. Once full, the *oldest* requests are the ones evicted, so a
+    /// generous value lets a spiky workload catch up instead of shedding work.
+    max_deferred_requests: usize,
 }
+
+/// The deferred queue defaults to holding 4096 requests.
+pub const DEFAULT_MAX_DEFERRED_REQUESTS: usize = 4096;
 
 impl Default for DecisionEngineConfig {
     fn default() -> Self {
         Self {
             write_picked_message: true,
             emit_picked_event: true,
+            max_decisions_per_tick: None,
+            max_deferred_requests: DEFAULT_MAX_DEFERRED_REQUESTS,
         }
+    }
+}
+
+impl DecisionEngineConfig {
+    /// How many decision requests one tick may process, if capped.
+    /// 
+    /// A budget of zero would mean no progress ever, so it is clamped to one.
+    pub fn decision_budget(&self) -> Option<usize> {
+        self.max_decisions_per_tick.map(|budget| budget.max(1))
+    }
+
+    /// Caps how many decision requests are processed per tick.
+    /// 
+    /// Requests over budget wait in the deferred queue (served oldest-first, and only with budget
+    /// left over after the current tick's arrivals). Lower it below the backlog and the queue will
+    /// eventually start evicting the oldest requests - that is the intended backpressure.
+    pub fn set_decision_budget(&mut self, budget: usize) -> &mut Self {
+        self.max_decisions_per_tick = Some(budget.max(1));
+        self
+    }
+
+    /// Removes the per-tick decision budget; every pending request is processed on its own tick.
+    pub fn set_decision_budget_unlimited(&mut self) -> &mut Self {
+        self.max_decisions_per_tick = None;
+        self
+    }
+
+    /// How many unprocessed requests the deferred queue may hold.
+    /// 
+    /// This never reports less than [`decision_budget`](Self::decision_budget), even if a smaller
+    /// value was set: a queue smaller than one tick's budget could not hold a tick's leftovers.
+    pub fn effective_deferred_capacity(&self) -> usize {
+        let budget = self.decision_budget().unwrap_or(0);
+
+        self.max_deferred_requests.max(budget).max(1)
+    }
+
+    /// Sets the deferred queue size, i.e. how much backlog may survive between ticks.
+    pub fn set_deferred_capacity(&mut self, capacity: usize) -> &mut Self {
+        self.max_deferred_requests = capacity;
+        self
     }
 }
 
@@ -136,9 +198,13 @@ fn consideration_adjustment(
 /// We refer to them by String keys in SmartObject definitions and resolve them at runtime 
 /// using a couple of custom Resources provided by Cranium; see `app.register_consideration()`, 
 /// `app.register_context_fetcher()` and `app.register_utility_curve()` for API details.
+/// 
+/// Input comes from [`AiDecisionRequestsBuffer`] rather than straight from the message stream:
+/// the queue owns the per-tick budget and the carry-over backlog, and it has already collapsed
+/// duplicate requests by `(AI, Pawn)`. This system only ever scores the batch it is handed.
 pub fn decision_engine(
     world_ref: &World,
-    mut requests: MessageReader<AiDecisionRequestedMessage>,
+    request_queue: Res<AiDecisionRequestsBuffer>,
     actionset_store: Res<ActionSetStore>,
     context_fetcher_system_map: Res<ContextFetcherKeyToSystemMap>,
     consideration_system_map: Res<ConsiderationKeyToSystemMap>,
@@ -157,7 +223,7 @@ pub fn decision_engine(
             #[cfg(feature = "logging")]
             bevy::log::debug!("decision_engine: ComputeTaskPool available, parallelizing...");
 
-            let request_pool: Vec<&AiDecisionRequestedMessage> = requests.read().collect();
+            let request_pool: Vec<&AiDecisionRequestedMessage> = request_queue.batch.iter().collect();
             
             request_pool.par_splat_map(
                 thread_pool, 
@@ -190,7 +256,7 @@ pub fn decision_engine(
             bevy::log::debug!("decision_engine: ComputeTaskPool unavailable, using sequential path...");
             
             parallel_commands.command_scope(|mut commands| {
-                for request in requests.read() {
+                for request in request_queue.batch.iter() {
                     // Factored out the per-request logic to a separate function:
                     run_decision_for_request(
                         request,

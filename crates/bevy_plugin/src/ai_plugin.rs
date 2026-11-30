@@ -239,7 +239,9 @@ impl Plugin for CraniumPlugin {
             FixedUpdate, 
             (
                 events::drain_decision_requests_into_buffer,
+                events::select_decision_batch,
             )
+            .chain()
             .in_set(schedule::CraniumSet::Request)
         )
 
@@ -249,16 +251,16 @@ impl Plugin for CraniumPlugin {
                 decision_loop::decision_engine,
             )
             .in_set(schedule::CraniumSet::Process)
-            .run_if(resource_changed::<events::LastAiDecisionRequested>)
+            .run_if(events::has_pending_decision_work)
         )
 
         .add_systems(
             FixedUpdate, 
             (
-                events::cleanup_decision_requests_buffer
+                events::maintain_decision_requests_buffer
             )
             .in_set(schedule::CraniumSet::Maintain)
-            .run_if(resource_changed::<events::LastAiDecisionRequested>)
+            .run_if(events::has_pending_decision_work)
         )
         ;
 
