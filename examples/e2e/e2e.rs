@@ -15,7 +15,7 @@ use cranium_bevy_plugin::CraniumPlugin;
 
 // These imports are needed for setting up stuff behind the scenes. 
 // In a normal setup, you usually shouldn't need to import these.
-use cranium::action_runtime::{ActionTrackerState};
+use cranium::action_runtime::{ActionTrackerOfAi, ActionTrackerState};
 use cranium::actionset::ActionSet;
 use cranium::considerations::{ConsiderationData};
 use cranium::curves::{LinearCurve, UtilityCurveExt};
@@ -23,7 +23,6 @@ use cranium::reflectmap::optins::CraniumKvMapMarker;
 use cranium::reflectmap::{EntityMarker, ReflectMapTypeMarker, RegisterReflectMapMarker};
 use cranium::smart_object::{ActionSetStore};
 use cranium_test_plugin::CraniumTestPlugin;
-
 
 fn main() {
     let mut app = App::new();
@@ -79,7 +78,6 @@ fn main() {
     }
 }
 
-
 const EXAMPLE_CONTEXT_FETCHER_NAME: &str = "e2e::ExampleCF";
 
 #[derive(TypePath)]
@@ -89,7 +87,6 @@ impl ReflectMapTypeMarker for StateMapMarker {
     type Value = CraniumKvMap<ActionState, ActionState>;
     const NAME: &'static str = "CraniumExampleActionStateTransitions";
 }
-
 
 #[derive(Debug, EntityEvent)]
 struct ExampleActionEvent{
@@ -129,7 +126,7 @@ static STATE_TRANSITION_MAP: LazyLock<Context> = LazyLock::new(|| {
 fn example_action(
     trigger: On<ExampleActionEvent>, 
     associated_ai_qry: Query<NameOrEntity, With<AIController>>,
-    mut tracker_state_qry: Query<&mut ActionTrackerState>,
+    mut tracker_state_qry: Query<(&ActionTrackerOfAi, &mut ActionTrackerState)>,
     mut state_writer: MessageWriter<crate::action_state::AiActionStateChangeRequest>,
 ) {
     let event = trigger.event();
@@ -137,7 +134,13 @@ fn example_action(
 
     let ai_entity = event.entity;
 
-    let maybe_tracker_state = tracker_state_qry.get_mut(ai_entity);
+    // ActionTrackers are their own Entities, so this AI's tracker state is found through the
+    // relationship rather than a Component sitting on the AI itself.
+    let maybe_tracker_state = tracker_state_qry
+        .iter_mut()
+        .find(|(owner, _state)| owner.owner_ai() == ai_entity)
+        .map(|(_owner, state)| state.0)
+    ;
     
     let maybe_ai_owner = associated_ai_qry
         .get(ai_entity)
@@ -153,10 +156,10 @@ fn example_action(
         "state_mapping".into()
     );
 
-    let curr_state = match maybe_tracker_state.as_ref() {
-        Ok(state) => state.0.clone(),
-        Err(err) => {
-            bevy::log::info!("Could not find a State for AI {:?} - {:?}", ai_entity, err);
+    let curr_state = match maybe_tracker_state {
+        Some(state) => state,
+        None => {
+            bevy::log::info!("Could not find a State for AI {:?} - treating the Action as fresh", ai_entity);
             ActionState::Ready
         },
     };
@@ -171,20 +174,20 @@ fn example_action(
                 ai_owner, curr_state, state_mapping
             );
             panic!("Could not find a mapped target state from the current state!");
-        },
+        }
         Some(new_state) => new_state
     };
 
     bevy::log::info!("example_action for AI {:?}: Requesting state change to {:?}", ai_owner, new);
 
+    // NOTE: this must match the Action's own `action_key` - state changes are routed to a tracker
+    //       by (AI, action_key), because one AI may own several trackers at the same time.
     state_writer.write(crate::action_state::AiActionStateChangeRequest {
         entity: event.entity,
-        action: "example_action".to_string(),
+        action: "e2e::ExampleAction".to_string(),
         to_state: *new,
     });
-
 }
-
 
 fn action_state_change_observer(
     trigger: On<crate::action_state::AiActionStateChange>,
@@ -192,7 +195,6 @@ fn action_state_change_observer(
     let event = trigger.event();
     bevy::log::info!("{:?} for AI {:?}: New state is {:?}", event.action, event.entity, event.to_state);
 }
-
 
 /// A simple 2d Position component for demo purposes only.
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -284,7 +286,6 @@ fn setup_default_action_tracker_config(
     );
 }
 
-
 fn example_consideration_one(
     _inputs: ConsiderationInputs,
     qry: Query<&ActionTrackerState>
@@ -372,7 +373,6 @@ fn example_consideration_three(
     // We'll use .into() to ensure that we can ignore simple output interface changes.
     val.into()
 }
-
 
 fn example_action_handler(
     inputs: ActionHandlerInputs,

@@ -47,9 +47,14 @@ pub fn capture_map<SV: ReflectMapStorageValue>(
     let mut entries = Vec::with_capacity(map.entries.len());
 
     for ((typepath, key), value) in map.iter_raw() {
-        let info = markers.by_typepath
-            .get(typepath)
-            .ok_or(CaptureError::MarkerNotRegistered { typepath: *typepath })?;
+        // The map's own key is the marker typepath by default, but the marker NAME under
+        // `reflectmap_keys_by_name_const` - so mirror the same choice `ReflectMap::get_raw()`
+        // and `rehydrate_map()` make, or capture disagrees with the map it is capturing.
+        let info = cfg_select! {
+            feature = "reflectmap_keys_by_name_const" => { markers.by_name.get(typepath) },
+            _ => markers.by_typepath.get(typepath)
+        }
+        .ok_or(CaptureError::MarkerNotRegistered { typepath: *typepath })?;
 
         // Integrity: the stored value must match the marker's declared shape.
         let found = value.reflect_type_path().to_string();

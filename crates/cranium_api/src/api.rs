@@ -492,8 +492,13 @@ pub extern "C" fn cranium_api_version() -> u32 {
 /// Releases the payload behind `blob_id`, which came from an `ApiOutMsg::ActionChosen`.
 /// 
 /// This is the host's only obligation with respect to a context payload. Calling it twice, or for a
-/// handle that has already been swept, returns `false` and is harmless: handles are never reused, so
-/// a stale id can never resolve to someone else's context.
+/// handle that has already been swept, returns `false` and is harmless.
+/// 
+/// Slot indices ARE recycled - that is what keeps the store's memory proportional to peak concurrent
+/// payloads rather than to every allocation ever made. What makes a stale id safe is the generation
+/// tag packed above the slot index: every issuance advances it, so a handle minted for an earlier
+/// occupant of a recycled slot fails the identity check and reads as 'already released' instead of
+/// resolving to some other agent's context.
 #[unsafe(no_mangle)]
 pub extern "C" fn cranium_blob_release(blob_id: u64) -> bool {
     cranium_ffi::BlobStore::release(blob_id)

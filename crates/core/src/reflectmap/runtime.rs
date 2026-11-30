@@ -6,7 +6,12 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! Contains the ReflectMap stuff that you actually care about during the program's lifetime 
 //! (as opposed to persistence, which outlives the program).
 
-use bevy::{platform::collections::HashMap, prelude::*, reflect::{GetTypeRegistration, Type}};
+use bevy::{platform::collections::HashMap, prelude::*, reflect::{GetTypeRegistration}};
+// `Type::path()` is only one of the two ways a marker key can be derived - under
+// `reflectmap_keys_by_name_const` the marker's own NAME is used instead, so this import is
+// dead there.
+#[cfg(not(feature = "reflectmap_keys_by_name_const"))]
+use bevy::reflect::Type;
 
 use crate::types::{CraniumCow, ReflectMapKey};
 

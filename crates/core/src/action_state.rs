@@ -9,7 +9,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::prelude::*;
 use bevy::{platform::collections::Equivalent, reflect::Reflect};
 
-use crate::{types, action_runtime::ActionTrackerState};
+use crate::{types, action_runtime::{ActionTracker, ActionTrackerState, AiActionTrackers}};
 
 #[cfg(any(feature = "actionset_loader"))]
 use serde::{Deserialize, Serialize};
@@ -103,8 +103,11 @@ impl Equivalent<ActionState> for &ActionState {
     }
 }
 
-
+/// A request to move one of an AI's ActionTrackers to a new lifecycle state.
 /// 
+/// `entity` is the AI, not the tracker: the tracker is found by matching `action` against the
+/// ActionKeys of the trackers in the AI's [`AiActionTrackers`] list. When several of an AI's
+/// Actions are in flight at once, that key is what says which one this request is about.
 #[derive(Message)]
 pub struct AiActionStateChangeRequest {
     pub entity: Entity,
@@ -112,69 +115,80 @@ pub struct AiActionStateChangeRequest {
     pub to_state: crate::action_state::ActionState,
 }
 
-
 /// Signals that an Action has transitioned between two states: from_state -> to_state.
+/// 
+/// Targeted at the owning AI. `action_tracker` names the specific tracker Entity whose state
+/// changed, because one AI may own several ActionTrackers concurrently.
 #[derive(EntityEvent)]
 pub struct AiActionStateChange {
     pub entity: Entity,
     pub action: types::ActionKey,
+    pub action_tracker: Entity,
     pub from_state: Option<crate::action_state::ActionState>,
     pub to_state: crate::action_state::ActionState,
 }
 
 /// A System that processes all pending AiActionStateChangeRequest and applies them. 
 /// Can be scheduled as a System or (via `action_state_update_handler_observer()`) as an Observer.
+/// 
+/// Requests name the AI rather than the tracker, so the request's [`ActionKey`](types::ActionKey) is
+/// what picks the right tracker out of the AI's [`AiActionTrackers`] - an AI may own several at
+/// once. An ActionHandler is registered per key, so it always knows the key it needs to send.
 pub fn action_state_update_handler(
     mut request_reader: MessageReader<AiActionStateChangeRequest>,
-    mut tracker_state_qry: Query<&mut ActionTrackerState>,
+    owners_qry: Query<&AiActionTrackers>,
+    mut trackers_qry: Query<(&ActionTracker, &mut ActionTrackerState)>,
     mut commands: Commands,
 ) {
     request_reader.read().for_each(|msg| {
-        let maybe_tracker_state = tracker_state_qry.get_mut(msg.entity);
+        // Walk the AI's own tracker list rather than scanning every tracker in the world - that
+        // index is the reason the relationship exists.
+        let maybe_owned = owners_qry.get(msg.entity).ok();
 
-        match maybe_tracker_state {
-            Err(_err) => {
-                #[cfg(feature = "logging")]
-                bevy::log::debug!("{:?}: ActionTracker does not exist: {:?}", &msg.action, _err);
-                match commands.get_entity(msg.entity) {
-                    Err(_err) => {
-                        #[cfg(feature = "logging")]
-                        bevy::log::error!("{:?}: AI {:?} does not exist??? - {:?}", &msg.action, msg.entity, _err);
-                    }
-                    Ok(mut cmds) => {
-                        #[cfg(feature = "logging")]
-                        bevy::log::debug!("{:?}: Inserting new ActionState for AI {:?} - {:?}", &msg.action, msg.entity, &msg.to_state);
-                        cmds.trigger(|ent| AiActionStateChange {
-                            action: msg.action.clone(),
-                            entity: ent,
-                            from_state: None, 
-                            to_state: msg.to_state.clone(),
-                        });
-                        cmds.insert(ActionTrackerState(msg.to_state));
-                    }
-                }
+        for tracker_entity in maybe_owned.into_iter().flat_map(|owned| owned.iter()) {
+            let Ok((tracker, mut state)) = trackers_qry.get_mut(tracker_entity) else {
+                continue;
+            };
+
+            if tracker.0.action.action_key != msg.action {
+                continue;
             }
-            Ok(mut state) => { 
-                #[cfg(feature = "logging")]
-                bevy::log::debug!("example_action for AI {:?}: Updating the state to new value {:?}", msg.entity, msg.to_state);
-                let current = state.get_state().clone();
-                commands.trigger(AiActionStateChange {
-                    action: msg.action.clone(),
-                    entity: msg.entity,
-                    from_state: Some(current), 
-                    to_state: msg.to_state.clone(),
-                });
-                state.set_state(msg.to_state);
-            },
+
+            let current = state.get_state().clone();
+
+            #[cfg(feature = "logging")]
+            bevy::log::debug!(
+                "action_state_update_handler: Action {:?} for AI {:?}: {:?} -> {:?}",
+                &msg.action, msg.entity, current, msg.to_state
+            );
+
+            commands.trigger(AiActionStateChange {
+                entity: msg.entity,
+                action: msg.action.clone(),
+                action_tracker: tracker_entity,
+                from_state: Some(current), 
+                to_state: msg.to_state.clone(),
+            });
+
+            state.set_state(msg.to_state);
+
+            return;
         }
+
+        // Nothing matched: either the Action is over already, or the caller sent a key that does
+        // not belong to any of this AI's trackers. Either way there is nothing sensible to apply,
+        // and inventing a state Component here is how the old code produced phantom trackers.
+        #[cfg(feature = "logging")]
+        bevy::log::warn!(
+            "action_state_update_handler: no ActionTracker for Action {:?} is owned by AI {:?} - dropping the state change to {:?}",
+            &msg.action, msg.entity, msg.to_state
+        );
     });
 }
-
 
 /// An event that 
 #[derive(Event)]
 pub struct ProcessActionStateUpdatesSignal;
-
 
 /// An Observer wrapper for `action_state_update_handler()`, triggered by ProcessActionStateUpdatesSignal. 
 /// Can be used as a 'sparse' replacement for normal Schedule-based processing or in parallel to it as a 
@@ -182,12 +196,12 @@ pub struct ProcessActionStateUpdatesSignal;
 pub fn action_state_update_handler_observer(
     _trigger: On<ProcessActionStateUpdatesSignal>,
     request_reader: MessageReader<AiActionStateChangeRequest>,
-    tracker_state_qry: Query<&mut ActionTrackerState>,
+    owners_qry: Query<&AiActionTrackers>,
+    trackers_qry: Query<(&ActionTracker, &mut ActionTrackerState)>,
     commands: Commands,
 ) {
-    action_state_update_handler(request_reader, tracker_state_qry, commands);
+    action_state_update_handler(request_reader, owners_qry, trackers_qry, commands);
 }
-
 
 pub struct ActionStateUpdatesPlugin;
 
