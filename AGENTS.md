@@ -60,7 +60,8 @@ Toolchain: `cargo`/`rustc` 1.98.1. `test_config.toml` pins lld/clang linkers.
 
 ```sh
 cargo check --workspace --all-targets     # fast feedback; ~1s warm, long cold. Exit 0, warnings only.
-cargo test -p cranium-core --lib          # 20 tests: ReflectMap + persistence + one events test. All pass.
+cargo test -p cranium-core --lib          # 37 tests: ReflectMap + persistence + action lifecycle + request queue. All pass.
+cargo test -p cranium-core -p cranium-ffi -p cranium-api --all-features  # 84 tests. All pass.
 cargo build -p cranium-api                # REQUIRED to produce cranium_api.dll/.so for the AI-Server example
 cargo run --example e2e                   # end-to-end native-AI demo; exits on its own (~10s trailing sleep)
 cargo run --example ai_server             # AI-Server demo (transport only); ~3 min by design (heartbeat timeout)
@@ -126,7 +127,7 @@ _localdocs/                GITIGNORED journal: _notes.txt, _todos.txt, strategic
 | `reflectmap/` | `ReflectMap` — heterogeneously-typed hashmap. `runtime.rs` (type + trait), `registry.rs`, `markers/` (built-ins, opt-in generic markers, plugin), `persistence/` (capture/rehydrate, feature-gated). |
 | `action_runtime.rs` | `ActionTracker*` component bundle, spawn/despawn observers, `ActionTrackerSpawnConfig(+Builder)`, `UserDefaultActionTrackerSpawnConfig`, `TickBasedActionTrackerPlugin`. |
 | `action_state.rs` | `ActionState` enum + transitions, `AiActionStateChangeRequest` (Message) / `AiActionStateChange` (EntityEvent), `ActionStateUpdatesPlugin`. |
-| `events.rs` | `AiActionPickedPayload/Event/Message`, `AiDecisionRequested(+Message)`, `AiActionDispatchToUserCode`, `NoDecisionMessage`, decision-request buffering + dedup. |
+| `events.rs` | `AiActionPickedPayload/Event/Message`, `AiDecisionRequested(+Message)`, `AiActionDispatchToUserCode`, `NoDecisionMessage`, and `AiDecisionRequestsBuffer` (per-tick dedup, bounded deferred ring, selected batch) with its drain/select/maintain systems. |
 | `smart_object.rs` | `ActionSetStore` (Resource, name→ActionSet) and `SmartObjects` (Component, list of keys). Design rationale in comments — worth reading. |
 | `lods.rs` | LOD levels + `AILevelOfDetail` component. |
 | `schedule.rs` | `CraniumSet` stage enum + opaque host-facing `CraniumAiStartupStage`/`CraniumAiUpdateStage`. |
@@ -184,9 +185,14 @@ Hosts are only supposed to order against the opaque wrapper sets.
    archetypes are created.
 2. **Request** — `drain_decision_requests_into_buffer` moves `AiDecisionRequestedMessage`s
    into `AiDecisionRequestsBuffer`, **deduplicating on `(Entity, Pawn)`** within a tick, and
-   stamps `LastAiDecisionRequested`. (The `AiDecisionRequested` EntityEvent is only a
-   compat bridge: `bridge_decision_request_event`.)
-3. **Process** — `decision_loop::decision_engine`. Takes `&World` + `ParallelCommands`, and
+   stamps `LastAiDecisionRequested`. `select_decision_batch` then fills the tick's `batch`:
+   up to `DecisionEngineConfig`'s per-tick budget out of the fresh requests first, then out of
+   the deferred backlog, skipping backlog entries the batch already accounts for (they cost no
+   budget). (The `AiDecisionRequested` EntityEvent is only a compat bridge:
+   `bridge_decision_request_event`.)
+3. **Process** — `decision_loop::decision_engine`. Reads `AiDecisionRequestsBuffer.batch` and
+   holds no `MessageReader` of its own, so the dedup above is the only intake. Takes
+   `&World` + `ParallelCommands`, and
    `par_splat_map`s over requests when `ComputeTaskPool` exists, else runs sequentially.
    Per request: verify it's an `AIController` → check LOD (`is_inactive`) → read `Pawn` →
    gather `SmartObjects.actionset_refs` → `ActionSetStore.map_by_name` → for each template:
@@ -200,7 +206,13 @@ Hosts are only supposed to order against the opaque wrapper sets.
    simple-observer, simple-message, or ActionTracker (default). All end in
    `handle_dispatch_to_user_actions`, which resolves `action_key` → `ActionPickCallback` and
    calls it with `(ai, Option<pawn>, ctx)` + `Commands`.
-5. **Maintain** — buffer cleanup; `actiontracker_done_cleanup_system` despawns terminal trackers.
+5. **Maintain** — `maintain_decision_requests_buffer` carries anything the tick's budget did
+   not reach into the deferred ring (evicting the oldest entries once it is full) and clears
+   `batch`; `actiontracker_done_cleanup_system` despawns terminal trackers.
+
+`decision_engine` and `maintain_decision_requests_buffer` are gated on
+`events::has_pending_decision_work` — "something is queued", not `resource_changed`: a tick that
+brings in no new requests can still have a backlog worth working through.
 
 Scoring model, for the record: `ActionScore` is `f32`; Consideration scores live on `[0,1]`;
 an Action's score is the product of its Consideration scores (clamped at 0 ⇒ eliminated),
@@ -282,12 +294,13 @@ app.register_map_marker::<MyMarker>();
 
 Verified observations — treat as the "don't step here" list:
 
-1. **Contexts are not FFI-safe yet, and this is active work.** Switching `Context` to
-   `ReflectMap` put a `HashMap` inside `ApiOutMsg::ActionChosen`, so `cargo check` warns
-   `extern block uses type HashMap<...>, which is not FFI-safe` in `examples/ai_server`.
-   `ReflectMap` has `#[repr(C)]` but that does nothing for a `HashMap` field. Last journal
-   entry: *"Still need to make Contexts FFI-safe!"* Don't be surprised by these warnings;
-   do fix them properly if asked.
+1. **No `Context` crosses the ABI — it is serialized instead.** `StagedApiOutMsg::ActionChosen`
+   carries a `BlobHandle`, not a `Context`: the decision handler is the last place holding the
+   marker registry, type registry and host-id registry together, so it encodes there
+   (`cranium_api::context_payload`) and stores the bytes in `cranium-ffi`'s generational
+   `BlobStore`. The host reads them with the blob accessors and must `cranium_blob_release`
+   them. Consequence for maintainers: `Context`'s own `#[repr(C)]` is vestigial — it is a
+   `ReflectMap` containing a `HashMap`, and nothing relying on that attribute should be added.
 2. **`CraniumPlugin` does NOT add `BasicReflectTypemarkersPlugin`.** The built-in markers
    (`Cranium*Marker` for ints/floats/bool/`()`/`String`/`Cow<str>`/`Entity`) plus
    `CraniumKvMapMarker<K,V>` opt-ins must be registered by the app itself, or `ReflectMap`
@@ -373,8 +386,11 @@ Verified observations — treat as the "don't step here" list:
 
 From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branch state:
 
-- **Context/FFI-safety** (current branch `feature/pluginize-actiontrackers` is the tail end of
-  the Context→ReflectMap refactor). Next: make `Context` FFI-safe for `ActionChosen`.
+- **Host-side control surface.** `RegisterHostActionId` has no inverse (no unregister, no
+  re-query, no enumeration, though `HostActionIdMap` already has `remove()`/`get_action_key()`);
+  decisions export one target at a time while spawn/despawn have `_batch` variants;
+  `request_spawn`/`register_host_action_id` return `true` even when `IN_CHANNEL` is unset, so
+  the return value is not a liveness signal.
 - **GOAP planners as a sidecar to IAUS.** This is the stated reason the library is framed as
   general "advanced AI" rather than "a utility-AI library". Not started; expect *new* modules
   wired into the existing registries/schedule, not a rewrite of `decision_loop.rs`.

@@ -20,6 +20,36 @@ use cranium_core::smart_object;
 #[cfg(feature = "include_actionset_loader")]
 use cranium_actionset_loader::ActionSetAssetPlugin;
 
+/// Which `ActionSet` format backend `CraniumPlugin` registers on your behalf.
+/// 
+/// `CraniumPlugin` is not the place to pick a serialization format, but `include_actionset_loader`
+/// has to register *some* loader. So it resolves to the first enabled format in a fixed order of
+/// preference - RON, then YAML, JSON, TOML, MessagePack, CBOR, Postcard. Enable one of the passthrough
+/// features to choose.
+/// 
+/// If you want several formats registered at once, or a backend of your own, register
+/// `ActionSetAssetPlugin::<YourBackend>::default()` yourself and leave this feature off.
+#[cfg(all(feature = "include_actionset_loader", feature = "ron_support"))]
+type ActionsetBackend = cranium_actionset_loader::ron_support::RonActionSetLoader;
+#[cfg(all(feature = "include_actionset_loader", not(any(feature = "ron_support")), feature = "yaml_support"))]
+type ActionsetBackend = cranium_actionset_loader::yaml_support::YamlActionSetLoader;
+#[cfg(all(feature = "include_actionset_loader", not(any(feature = "ron_support", feature = "yaml_support")), feature = "json_support"))]
+type ActionsetBackend = cranium_actionset_loader::json_support::JsonActionSetLoader;
+#[cfg(all(feature = "include_actionset_loader", not(any(feature = "ron_support", feature = "yaml_support", feature = "json_support")), feature = "toml_support"))]
+type ActionsetBackend = cranium_actionset_loader::toml_support::TomlActionSetLoader;
+#[cfg(all(feature = "include_actionset_loader", not(any(feature = "ron_support", feature = "yaml_support", feature = "json_support", feature = "toml_support")), feature = "msgpack_support"))]
+type ActionsetBackend = cranium_actionset_loader::msgpack_support::MsgpackActionSetLoader;
+#[cfg(all(feature = "include_actionset_loader", not(any(feature = "ron_support", feature = "yaml_support", feature = "json_support", feature = "toml_support", feature = "msgpack_support")), feature = "std", not(feature = "nostd_support"), feature = "cbor_support"))]
+type ActionsetBackend = cranium_actionset_loader::cbor_support::CborActionSetLoader;
+#[cfg(all(feature = "include_actionset_loader", not(any(feature = "ron_support", feature = "yaml_support", feature = "json_support", feature = "toml_support", feature = "msgpack_support", feature = "cbor_support")), feature = "postcard_support"))]
+type ActionsetBackend = cranium_actionset_loader::postcard_support::PostcardActionSetLoader;
+#[cfg(all(feature = "include_actionset_loader", not(any(feature = "ron_support", feature = "yaml_support", feature = "json_support", feature = "toml_support", feature = "msgpack_support", feature = "cbor_support", feature = "postcard_support"))))]
+compile_error!(
+    "cranium-bevy-plugin: `include_actionset_loader` needs a format to register. Enable one of \
+     ron_support / yaml_support / json_support / toml_support / msgpack_support / cbor_support / \
+     postcard_support, or register ActionSetAssetPlugin yourself and turn this feature off."
+);
+
 #[cfg(feature = "ai_server")]
 use cranium_core::bevy::remote::RemotePlugin;
 
@@ -203,7 +233,7 @@ impl Plugin for CraniumPlugin {
         if self.include_actionset_loader {
             app
             .add_plugins((
-                ActionSetAssetPlugin, 
+                ActionSetAssetPlugin::<ActionsetBackend>::default(), 
             ));
         }
 
@@ -211,7 +241,7 @@ impl Plugin for CraniumPlugin {
         if self.include_ai_server {
             app
             .add_plugins((
-                RemotePlugin, 
+                RemotePlugin::default(), 
             ));
         }
 

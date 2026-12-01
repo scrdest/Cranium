@@ -9,18 +9,28 @@ categories = ["game-development", "no-std"]
 repository = "https://github.com/scrdest/Cranium"
 
 [dependencies]
-cranium-core = {version = ">=0.1, <=0.3", path = "../core"}
+# Exactly one of `std` / `nostd_support` has to be selected for `cranium-core`: its type aliases
+# (`CraniumList`, `CraniumKvMap`, `CraniumRwLock`, `CraniumCow`, `ReflectMapKey`) exist only under one
+# of the two regimes, and core does not compile with neither. They are selected here, rather than
+# inherited from core's defaults, so that a consumer can pick `nostd_support` - and leave ReflectMap
+# persistence out. `std` is the default.
+cranium-core = {version = ">=0.1, <=0.3", path = "../core", default-features = false}
 cranium-actionset-loader = {version = "0.3.0", path = "../actionset_loader", optional = true}
 
 [dev-dependencies]
 
 [features]
-default = []
+default = ["std"]
 
-# Adds plugins needed to operate the AI Server mode of Cranium
-ai_server = []
+# Adds plugins needed to operate the AI Server mode of Cranium.
+# 
+# `RemotePlugin` lives behind `cranium-core/bevy_remote`, so this turns that on.
+ai_server = ["cranium-core/bevy_remote"]
 
-# Also adds the ActionSetAssetPlugin from cortex-actionset-loader for you.
+# Also adds the ActionSetAssetPlugin from cranium-actionset-loader for you.
+# 
+# The loader is generic over its format backend, so one of the format passthroughs below must also be
+# enabled; see `ActionsetBackend` in `ai_plugin.rs` for which one wins when several are.
 include_actionset_loader = [
     "cranium-actionset-loader"
 ]
@@ -29,6 +39,19 @@ logging = ["cranium-core/logging", "cranium-actionset-loader?/logging"]
 
 std = ["cranium-core/std", "cranium-actionset-loader?/std"]
 nostd_support = ["cranium-core/nostd_support", "cranium-actionset-loader?/nostd_support"]
+
+# ReflectMap persistence is a core concern this crate does not use. It is not in `default`; enable it
+# if the rest of your app expects `cranium-core`'s default feature set.
+reflectmap_persistence = ["cranium-core/reflectmap_persistence"]
+
+# ActionSet asset-loader formats, passed through. Only consulted by `include_actionset_loader`.
+json_support = ["cranium-actionset-loader?/json_support"]
+yaml_support = ["cranium-actionset-loader?/yaml_support"]
+toml_support = ["cranium-actionset-loader?/toml_support"]
+cbor_support = ["cranium-actionset-loader?/cbor_support"]
+msgpack_support = ["cranium-actionset-loader?/msgpack_support"]
+ron_support = ["cranium-actionset-loader?/ron_support"]
+postcard_support = ["cranium-actionset-loader?/postcard_support"]
 
 # Enable a small amount of optimization in the dev profile.
 [profile.dev]

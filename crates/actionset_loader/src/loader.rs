@@ -92,6 +92,10 @@ pub mod msgpack_support {
 
 #[cfg(any(all(feature = "cbor_support", feature = "std", not(feature = "nostd_support"))))]
 pub mod cbor_support {
+    // This module is only compiled with `std` on (see the gate above), but the crate itself is
+    // `#![no_std]`, so the crate has to be named explicitly for `std::io::Error` below to resolve.
+    extern crate std;
+
     use super::{ActionSetLoaderBackend, ActionSet};
 
     #[derive(Default, bevy_reflect::Reflect)]

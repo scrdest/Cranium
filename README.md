@@ -56,9 +56,11 @@ For an explanation of the concepts used in the code below, see the [Glossary](GL
 You may also want to have a look at the [Examples folder](examples) for additional executable examples.
 
 ```rust
-// Include the building blocks from Bevy and Cranium.
-use cranium_core::bevy::prelude::*;
+// Cranium's own prelude, plus Bevy's.
+use cranium::bevy::prelude::*;
 use cranium::prelude::*;
+
+use cranium::reflectmap::{BasicReflectTypemarkersPlugin, EntityMarker};
 use cranium_bevy_plugin::CraniumPlugin;
 
 /// A simple 2d Position component for demo purposes only.
@@ -71,109 +73,131 @@ impl Position2d {
     }
 }
 
-// We'll filter on this simple marker Component being present.
+/// We'll use this marker to stand in for "something an AI could interact with".
 #[derive(Component)]
-pub struct DumbMarker;
+struct Edible;
 
-/// A simple ContextFetcher that returns Entities with a DumbMarker
+/// A ContextFetcher answers "what could this Action be done *to*?".
+/// 
+/// It returns one `Context` per candidate target, which is what lets the engine score several
+/// candidates for the same ActionTemplate and pick the best of them.
 fn example_context_fetcher(
-    // Any CF must handle ContextFetcherInputs, even if they aren't used.
-    _inp: ContextFetcherInputs, 
-    // You can add any number of Queries, Resources, etc. here as long as they're read-only-compatible.
-    context_data_qry: Query<Entity, With<DumbMarker>>,
-) 
-// Any CF must output this type (it's some flavor of an array of Entity like Vec<Entity>, 
-// you generally should be able to let the library worry about it by using a `.collect()`).
--> ContextFetcherOutputs {
-    context_data_qry.iter().collect()
+    // Any CF must accept ContextFetcherInputs, even if it ignores them.
+    inputs: ContextFetcherInputs,
+    // Beyond that, read-only Queries and Resources are fair game.
+    foods: Query<(Entity, &Position2d), With<Edible>>,
+) -> ContextFetcherOutputs {
+    let (_ai, _pawn) = inputs.0;
+
+    let mut contexts = Vec::new();
+
+    for (target, _pos) in foods.iter() {
+        // A Context is a ReflectMap: named, typed slots that Cranium (and later your own code,
+        // possibly across an FFI boundary) can look up by name.
+        let mut map = ReflectMap::default();
+
+        // An Entity slot. Looking it up through the marker is what lets a non-Rust host receive
+        // an id *it* understands, rather than a Bevy handle it cannot use.
+        map.insert::<EntityMarker>("target".into(), target);
+
+        contexts.push(ThreadSafeRef::new(Context { map }));
+    }
+
+    contexts
 }
 
+/// A Consideration scores one candidate Context, returning a raw number.
+/// 
+/// The ActionSet says which range of numbers is interesting and how to interpret them, so this
+/// function stays reusable across Actions - and tunable by a designer without a recompile.
 fn example_consideration(
-    // Any Consideration must handle ConsiderationInputs, even if they aren't used.
-    inputs: types::ConsiderationInputs,
-    // You can add any number of Queries, Resources, etc. here as long as they're read-only-compatible.
-    // In this case, we'll only query for Positions.
-    qry: Query<&Position2d>
-) 
-// Any CF must output this type - this is just an Option<f32>, 
-// where None indicates the data provided is invalid in some way and Some(value) is later 
-// normalized between the Min and Max values of the Consideration to make it 'comparable'.
--> ConsiderationOutputs {
-    // These three values (AI Entity, optionally its Pawn Entity, and the Context Entity) are
-    // the standard Consideration inputs provided to every registered System by the runtime. 
-    let (ai, maybe_pawn, targ) = inputs.0;
+    inputs: ConsiderationInputs,
+    // As with CFs: any number of read-only Queries and Resources.
+    positions: Query<&Position2d>,
+) -> ConsiderationOutputs {
+    // The three standard inputs: the AI, its Pawn (if any), and the Context being scored.
+    let (_ai, maybe_pawn, ctx) = inputs.0;
 
-    // Validate the inputs. Instead of panicking, we'll return None.
-    // This means the runtime will recognize this Context was bad and ignore it, 
-    // but it can and will continue trying with other candidate Contexts.
-    let pawn = match maybe_pawn {
-        None => return None,
-        Some(p) => p,
-    };
+    // `None` disqualifies this candidate. That is *not* the same as scoring it zero, and the
+    // engine will go on to score the remaining candidates normally.
+    let pawn = maybe_pawn?;
+    let target = ctx.map.get::<EntityMarker>("target".into()).cloned()?;
 
-    let pawn_pos = match qry.get(pawn) {
-        Err(_) => return None,
-        Ok(pos) => pos,
-    };
+    let pawn_pos = positions.get(pawn).ok()?;
+    let target_pos = positions.get(target).ok()?;
 
-    let targ_pos = match qry.get(targ) {
-        Err(_) => return None,
-        Ok(pos) => pos,
-    };
+    let val = pawn_pos.euclid_distance(target_pos);
 
-    // Calculate the actual raw score:
-    let val = pawn_pos.euclid_distance(targ_pos);
-
-    // We'll use .into() to ensure that we can ignore simple output interface changes.
+    // .into() keeps this compiling if the output interface ever changes shape.
     val.into()
 }
 
-/// This is an example event that lives in *your game code* (not in Cranium) and handles movement triggers.
-#[derive(Event)]
-struct MoveTo(Entity, Entity);
-
-/// This is a (very crude) movement Action implementation that lives in *your game code* (no offense!), 
-/// not in Cranium - Cranium likely does not even know it exists at all.
-/// For each MoveTo event, moves some Entity (MoveTo.0) one step towards the target Entity (MoveTo.1).
-/// To keep things simple, we are assuming both Entities actually exist and have `Position2d`s.
-fn user_movement_observer(event: On<MoveTo>, mut pos_qry: Query<&Position2d>) {
-    let pawn = event.0;
-    let target = event.1;
-
-    let mut pawn_pos = pos_qry.get_mut(pawn).unwrap().0;
-    let target_pos = pos_qry.get(target).unwrap().0;
-
-    pawn_pos.move_towards(target_pos, 1.);
+/// This is an example event that lives in *your game code* (not in Cranium) and asks for movement.
+/// 
+/// `EntityEvent` events propagate from their `entity` field, hence the field name.
+#[derive(Debug, EntityEvent)]
+struct MoveTo {
+    entity: AiEntity,
+    target: Option<Entity>,
 }
 
-/// ActionHandlers bridge the gap between Cranium and your own game logic by using Commands 
-/// to raise Events, write Messages, spawn Entities, or whatever else your game responds to. 
+/// This is a (very crude) movement Action implementation that lives in *your game code* 
+/// (no offense!), not in Cranium - Cranium likely does not even know it exists.
+fn user_movement_observer(event: On<MoveTo>, mut positions: Query<&mut Position2d>) {
+    let move_to = event.event();
+
+    let Some(target) = move_to.target else { return; };
+
+    // Read the target first: the mutable pawn borrow has to stay short.
+    let Ok(target_pos) = positions.get(target).map(|pos| pos.0) else { return; };
+
+    let Ok(mut pawn_pos) = positions.get_mut(move_to.entity) else { return; };
+
+    pawn_pos.0 = pawn_pos.0.move_towards(target_pos, 1.0);
+}
+
+/// ActionHandlers bridge the gap between Cranium and your own game logic by using Commands
+/// to raise Events, write Messages, spawn Entities, or whatever else your game responds to.
 fn example_action_handler(inputs: ActionHandlerInputs, mut commands: Commands) {
-    // ActionHandlers always receive the same, standard parameters - they are functions, not Systems!
-    let (ai, pawn, ctx) = inputs;
-    // We'll build a MoveTo event and trigger it, which will itself trigger a `user_movement_observer()`.
-    commands.trigger(MoveTo(pawn.unwrap(), ctx));
+    // ActionHandlers always receive the same, standard parameters - they are functions, not Systems.
+    let (ai, _pawn, ctx) = inputs;
+
+    let target = ctx.map.get::<EntityMarker>("target".into()).cloned();
+
+    // We'll build a MoveTo event and trigger it, which will itself run `user_movement_observer()`.
+    commands.trigger(MoveTo { entity: ai, target });
 }
 
-// Putting it all together. You can easily port this example to a Plugin impl instead to wrap
+// Putting it all together. You can easily port this example to a Plugin impl instead, to wrap
 // your AI integration into a nice, portable bundle you can drop into your real `main()`.
 fn main() {
     let mut app = App::new();
 
     app
-        .add_plugins(CraniumPlugin)
-        // Registering a ContextFetcher is as simple as passing it in with a key. 
-        // 
-        // 'Namespacing' keys (here with `mycode::`) is not necessary, but it is 
-        // recommended to reduce the risk of key collisions.
-        .register_context_fetcher(example_context_fetcher, "mycode::example_cf")
-        // Registering Considerations follows the same general pattern as for CFs. 
-        // 
-        // Note that the key we are supplying can have absolutely nothing to do 
-        // with the actual name of the function, and that we could register 
-        // many different keys mapped to the same implementation!
-        .register_consideration(example_consideration, "mycode::distance2d")
-        .register_action_handler(example_action_handler, "mycode::move_to")
+    // Enables the main Cranium integration. It is configurable - `CraniumPlugin::default()` is
+    // the batteries-included setup.
+    .add_plugins(CraniumPlugin::default())
+
+    // Registers the built-in ReflectMap markers, `EntityMarker` above among them.
+    .add_plugins(BasicReflectTypemarkersPlugin)
+
+    // Registering a ContextFetcher is as simple as passing it in with a key.
+    // 
+    // 'Namespacing' keys (here with `mycode::`) is not necessary, but it is
+    // recommended to reduce the risk of key collisions.
+    .register_context_fetcher(example_context_fetcher, "mycode::example_cf")
+
+    // Registering Considerations follows the same general pattern as for CFs.
+    // 
+    // Note that the key we are supplying can have absolutely nothing to do
+    // with the actual name of the function, and that we could register
+    // many different keys mapped to the same implementation!
+    .register_consideration(example_consideration, "mycode::distance_2d")
+
+    .register_action_handler(example_action_handler, "mycode::move_to")
+
+    // Where the trigger from our ActionHandler lands.
+    .add_observer(user_movement_observer)
     ;
 
     app.run();
@@ -279,12 +303,17 @@ in the ECS World `Cranium` is running in).
 `ContextFetchers` receive some pre-defined inputs (normal function parameters whose types are 
 wrapped in Bevy's `In<T>` wrappers) to provide the necessary metadata to power your Queries.
 
-`ContextFetchers` should be *strictly read-only* and should return 
-lists of Entities that represent possible targets for Actions. 
+`ContextFetchers` should be *strictly read-only* and should return one `Context` per candidate
+target for an Action.
 
-For example, to eat an apple, a `ContextFetcher` for the `Eat` Action should return every 
-Entity that has an IsApple Component (possibly within some radius, or un-owned, or any other 
-extra logic you want the AI to account for - up to you).
+A `Context` is a `ReflectMap` - a set of named slots with typed values - rather than an Entity, 
+so a target can carry whatever data is cheap to gather once and expensive to re-derive per
+Consideration: an Entity to act upon, a precomputed distance, a stat, an id belonging to your
+own engine, a whole nested record.
+
+For example, to eat an apple, a `ContextFetcher` for the `Eat` Action should return one 
+`Context` per edible thing in reach (possibly within some radius, or un-owned, or any other 
+extra logic you want the AI to account for - up to you), each carrying that Entity in a slot.
 
 You can think of a `ContextFetcher` as a simple **filter** - they trim down all the Entities 
 in the World to just those that make sense for the Actions they work for.
@@ -301,7 +330,7 @@ wrong with the function you have built.
 
 `Considerations` are, like `ContextFetchers`, also Bevy Systems.
 They also take predefined inputs to help you build Queries in them 
-(including a Context returned from the `ContextFetcher`).
+(including the `Context` returned from the `ContextFetcher` that is being scored).
 
 `Considerations` should look up some quantifiable data about the world and return it 
 as a floating-point number. 
@@ -327,7 +356,7 @@ Cranium cannot - and should not - mandate an implementation style for *your* cod
 Instead, we use a translation layer of `ActionHandlers`.
 
 An `ActionHandler` is a function - ANY function - that takes a set of standard inputs 
-as defined by Cranium (basic helpful details - AI, Pawn & Context), plus `mut Commands`.
+as defined by Cranium (basic helpful details - AI, Pawn & the Context that won), plus `mut Commands`.
 
 `ActionHandlers` will be triggered by Cranium at appropriate times and are expected to 
 use the Commands to raise Events, write Messages, spawn Entities, or whatever else it 

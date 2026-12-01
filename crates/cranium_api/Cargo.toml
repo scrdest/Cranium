@@ -26,6 +26,12 @@ serde_json = {version = ">=1.0, <2.0",optional = false}
 [features]
 default = ["std", "logging", "debug"]
 
+# Context payload formats, passed through to cranium-ffi. JSON is on by default there so that a host
+# which has done nothing can still read what Cranium sends; the binary formats are opt-in.
+json_support = ["cranium-ffi/json_support"]
+cbor_support = ["cranium-ffi/cbor_support"]
+msgpack_support = ["cranium-ffi/msgpack_support"]
+
 std = ["cranium-core/std"]
 
 debug = ["cranium-core/debug"]
