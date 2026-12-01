@@ -31,7 +31,6 @@ use crate::reflectmap::*;
 use bevy::prelude::*;
 
 
-#[repr(C)]
 #[derive(Debug, Clone, TypePath)]
 pub struct Context {
     pub map: ReflectMap

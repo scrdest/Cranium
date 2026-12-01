@@ -40,3 +40,11 @@ jobs:
           RUSTFLAGS: "-L target/debug -L target/debug/deps"
           
       run: cargo test --workspace --verbose --no-fail-fast --config ./test_config.toml
+
+    # Feature-gated code is where things rot unnoticed: the `all` umbrella was silently broken until
+    # the 4.1/4.2 work, and every optional backend is a combination nobody builds by hand.
+    - name: Run Tests (all features)
+      env:
+          RUSTFLAGS: "-L target/debug -L target/debug/deps"
+
+      run: cargo test --workspace --all-features --verbose --no-fail-fast --config ./test_config.toml

@@ -376,14 +376,16 @@ fn release(blob: cranium_ffi::FfiBlob) {
 }
 
 fn spawn_demo_entity(host_id: u64, components: &str, request_key: RequestKey) {
-    let sent = cranium_api::request_spawn(
+    let status = cranium_api::request_spawn(
         host_id,
         cranium_ffi::FFIIngestedString::from(components.to_string()),
         request_key,
     );
 
-    if !sent {
-        println!("Failed to send a spawn request for host id {}!", host_id);
+    // `NotStarted` means the server is not up yet (retry), `ChannelClosed` means it is gone (restart
+    // it) - which is exactly the distinction a plain bool could not express.
+    if !status.is_ok() {
+        println!("Failed to send a spawn request for host id {} - {:?}!", host_id, status);
     }
 }
 
@@ -443,7 +445,10 @@ fn main() {
     // Declare our own id for the Action. Cranium cannot invent one: `ActionChosen` has to carry an
     // id *we* can map back to an implementation, so every pickable Action key needs a pairing.
     // Without this, the decision still happens - the message is simply never sent.
-    cranium_api::register_host_action_id(DEMO_ACTION_KEY, HOST_ACTION_ID_APPROACH);
+    // 
+    // The registration is acknowledged with `HostActionIdRegistered` (or refused with
+    // `HostActionIdRejected`), which is how a typo'd key becomes visible instead of silently quiet.
+    cranium_api::register_host_action_id(DEMO_ACTION_KEY, HOST_ACTION_ID_APPROACH, 0);
 
     // Spawn our world model: one agent, one target. The components are named by type, with their
     // fields; anything unregistered is rejected with an error message naming the type.

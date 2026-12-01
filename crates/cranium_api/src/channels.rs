@@ -3,19 +3,20 @@ This Source Code Form is subject to the terms of the Mozilla Public License, v. 
 If a copy of the MPL was not distributed with this file, 
 You can obtain one at https://mozilla.org/MPL/2.0/. 
 */
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use cranium_core::bevy::platform::collections::HashMap;
 use cranium_core::bevy::platform::sync::Arc;
 use cranium_core::bevy::prelude::*;
-use cranium_core::bevy::{platform::sync::{OnceLock}};
+use cranium_core::bevy::{platform::sync::{Mutex, MutexGuard, OnceLock}};
 use cranium_core::bevy::log;
 use cranium_core::ai::AIController;
 use cranium_core::actions::ActionKey;
 use cranium_core::events::{AiActionPickedEvent, AiDecisionRequestedMessage, NoDecisionMessage};
 use cranium_core::smart_object::SmartObjects;
 use crossbeam_channel;
-use cranium_ffi::{ApiInMsg, EntityOperation, HostIdType, HostMapped, NativeHostIdType, RequestKey, StagedApiOutMsg};
+use cranium_ffi::{ApiInMsg, ApiStatus, EntityOperation, HostIdType, HostMapped, NativeHostIdType, RequestKey, StagedApiOutMsg};
 
 use crate::spawn;
 
@@ -24,20 +25,127 @@ pub(crate) const DEFAULT_OUT_CHANNEL_BOUND: usize = 100;
 pub(crate) const MAX_FULL_TICKS_FOR_MAINTENANCE: usize = 10;
 
 
-/// The Channel that routes messages FROM the host TO the Cranium Bevy App. 
+/// The channel pair of the current server, or of the one that stopped most recently.
 /// 
-/// If Cranium is our 'brain', this would be our 'afferent nerves'.
-/// 
-/// This is used e.g. to sync state updates from the user to the AI engine.
-pub(crate) static IN_CHANNEL: OnceLock<crossbeam_channel::Sender<ApiInMsg>> = OnceLock::new();
+/// Behind a lock rather than set-once, because a host is allowed to stop a server and start another
+/// one - a level reload is not a reason to restart the whole process - and a `OnceLock` cannot be
+/// cleared once filled.
+pub(crate) struct Channels {
+    /// Routes messages FROM the host TO the Cranium Bevy App. If Cranium is our 'brain', these are
+    /// the 'afferent nerves'. `None` means no server is running.
+    pub(crate) inbound: Option<crossbeam_channel::Sender<ApiInMsg>>,
 
+    /// Routes messages FROM Cranium back TO the host - the 'efferent nerves'. This is what carries
+    /// chosen Actions and every other `ApiOutMsg` out of the AI engine.
+    /// 
+    /// Outlives [`Channels::inbound`]: a host may still be draining what the server sent before it
+    /// stopped, and dropping the receiver at shutdown would silently discard those messages.
+    pub(crate) outbound: Option<crossbeam_channel::Receiver<StagedApiOutMsg>>,
+}
 
-/// The Channel that routes messages FROM Cranium back TO the user. 
+fn channels() -> &'static Mutex<Option<Channels>> {
+    static CHANNELS: OnceLock<Mutex<Option<Channels>>> = OnceLock::new();
+    CHANNELS.get_or_init(|| Mutex::new(None))
+}
+
+fn lock_channels() -> MutexGuard<'static, Option<Channels>> {
+    channels().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Publishes a freshly built channel pair.
 /// 
-/// If Cranium is our 'brain', this would be our 'efferent nerves'.
+/// Returns false when another server is still registered: two servers in one process would both be
+/// reading the same input channel, so neither could be addressed unambiguously from the entry points.
+pub(crate) fn install(
+    inbound: crossbeam_channel::Sender<ApiInMsg>,
+    outbound: crossbeam_channel::Receiver<StagedApiOutMsg>,
+) -> bool {
+    let mut guard = lock_channels();
+
+    let server_is_live = guard
+        .as_ref()
+        .map(|channels| channels.inbound.is_some())
+        .unwrap_or(false);
+
+    match server_is_live {
+        true => false,
+        false => {
+            *guard = Some(Channels {
+                inbound: Some(inbound),
+                outbound: Some(outbound),
+            });
+            true
+        }
+    }
+}
+
+/// Marks the server as stopped, so that another one can be started and calls in the meantime report
+/// [`ApiStatus::NotStarted`] rather than queueing into a channel nobody is reading.
 /// 
-/// This is used to exfiltrate data such as chosen Actions out of the AI engine and into the host.
-pub(crate) static OUT_CHANNEL: OnceLock<crossbeam_channel::Receiver<StagedApiOutMsg>> = OnceLock::new();
+/// The outbound half is deliberately left in place: whatever the server managed to send before it
+/// stopped is still the host's to read, and a host that drains until it runs dry is doing the right
+/// thing. The next server replaces it.
+pub(crate) fn retire() {
+    if let Some(channels) = lock_channels().as_mut() {
+        channels.inbound = None;
+    }
+}
+
+/// A clone of the inbound sender, if a server is live.
+pub(crate) fn inbound_sender() -> Option<crossbeam_channel::Sender<ApiInMsg>> {
+    lock_channels()
+        .as_ref()
+        .and_then(|channels| channels.inbound.clone())
+}
+
+/// A clone of the outbound receiver.
+/// 
+/// Keeps answering after the server stops, so that a host draining messages does not lose the last
+/// of them; only a new server replaces it.
+/// 
+/// Cloned rather than borrowed so that a blocking read never holds the lock the entry points need.
+pub(crate) fn outbound_receiver() -> Option<crossbeam_channel::Receiver<StagedApiOutMsg>> {
+    lock_channels()
+        .as_ref()
+        .and_then(|channels| channels.outbound.clone())
+}
+
+/// Hands one message to the server, without ever blocking the calling thread.
+pub(crate) fn send_inbound(msg: ApiInMsg) -> ApiStatus {
+    match inbound_sender() {
+        Some(sender) => status_of_send(sender.try_send(msg)),
+        None => ApiStatus::NotStarted,
+    }
+}
+
+/// Maps a non-blocking send onto a status.
+/// 
+/// `try_send` hands the message back on failure and it is dropped rather than retried: blocking the
+/// host's thread on the AI's queue would be a worse failure than losing one message, and a host can
+/// tell what happened from the status it gets back.
+fn status_of_send(result: Result<(), crossbeam_channel::TrySendError<ApiInMsg>>) -> ApiStatus {
+    match result {
+        Ok(()) => ApiStatus::Ok,
+
+        Err(crossbeam_channel::TrySendError::Full(dropped)) => {
+            #[cfg(feature = "logging")]
+            log::error!("Cranium input queue is full - dropping {:?}.", dropped);
+            let _ = dropped;
+            ApiStatus::QueueFull
+        }
+
+        Err(crossbeam_channel::TrySendError::Disconnected(dropped)) => {
+            #[cfg(feature = "logging")]
+            log::error!("Cranium input channel is closed - dropping {:?}.", dropped);
+            let _ = dropped;
+            ApiStatus::ChannelClosed
+        }
+    }
+}
+
+/// The one thing that makes a registration pointless: this app has no registry for the id type the
+/// inbound channel speaks.
+const NO_HOST_ACTION_ID_MAP: &str = "this app has no HostActionIdMap for NativeHostIdType, so no ActionChosen can be emitted";
 
 
 /// A Resource that represents Read access to the Input channel, 
@@ -66,6 +174,9 @@ they are specialized tools for niche purposes only!
 /// Intended for mocking purposes - NOT for production use!
 #[derive(Resource)]
 pub(crate) struct ApiInputChannelMock {
+    /// The plugin fills this in so a test can push input through the app the same way a host would.
+    /// Nothing in a release build reads it, hence the allow.
+    #[allow(dead_code)]
     pub(crate) sender: crossbeam_channel::Sender<ApiInMsg>
 }
 
@@ -94,6 +205,102 @@ pub(crate) struct DecisionRequestedMsg<I: HostIdType> {
 #[derive(Message, Debug)]
 pub(crate) struct QueuedApiOutMessage(pub(crate) StagedApiOutMsg);
 
+
+/// Stores one Action key pairing and acknowledges it - or refuses it, with a reason.
+/// 
+/// A refusal is as important to report as an acknowledgement: without a registry the host would never
+/// receive an `ActionChosen`, and a typo'd key would look exactly like a decision engine with nothing
+/// to say.
+fn register_host_action_id(
+    map: Option<&mut HostActionIdMap<NativeHostIdType>>,
+    action_key: String,
+    host_id: NativeHostIdType,
+    request_key: RequestKey,
+    message_queue: &mut MessageWriter<QueuedApiOutMessage>,
+) {
+    match map {
+        Some(map) => {
+            map.insert(host_id.clone(), action_key.clone());
+
+            message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::HostActionIdRegistered {
+                host_id,
+                request_key,
+            }));
+        }
+
+        None => {
+            message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::HostActionIdRejected {
+                host_id,
+                request_key,
+                comment: Arc::new(NO_HOST_ACTION_ID_MAP.to_string()),
+            }));
+        }
+    }
+}
+
+/// Withdraws one pairing, reporting whether the map actually held it.
+fn unregister_host_action_id(
+    map: Option<&mut HostActionIdMap<NativeHostIdType>>,
+    action_key: String,
+    host_id: NativeHostIdType,
+    request_key: RequestKey,
+    message_queue: &mut MessageWriter<QueuedApiOutMessage>,
+) {
+    match map {
+        Some(map) => {
+            let was_registered = map.remove(&host_id, &action_key);
+
+            message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::HostActionIdUnregistered {
+                host_id,
+                request_key,
+                was_registered,
+            }));
+        }
+
+        None => {
+            message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::HostActionIdRejected {
+                host_id,
+                request_key,
+                comment: Arc::new(NO_HOST_ACTION_ID_MAP.to_string()),
+            }));
+        }
+    }
+}
+
+/// Answers an enumeration: the total first, so the host can size its array, then one entry per pair.
+fn list_host_action_ids(
+    map: Option<&HostActionIdMap<NativeHostIdType>>,
+    request_key: RequestKey,
+    message_queue: &mut MessageWriter<QueuedApiOutMessage>,
+) {
+    let Some(map) = map else {
+        message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::HostActionIdRejected {
+            host_id: NativeHostIdType::U64(0),
+            request_key,
+            comment: Arc::new(NO_HOST_ACTION_ID_MAP.to_string()),
+        }));
+        return;
+    };
+
+    let entries: Vec<(Arc<ActionKey>, Arc<NativeHostIdType>)> = map
+        .iter()
+        .map(|(action_key, host_id)| (action_key.clone(), host_id.clone()))
+        .collect();
+
+    message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::HostActionIdsListed {
+        request_key,
+        count: entries.len() as u64,
+    }));
+
+    for (index, (action_key, host_id)) in entries.into_iter().enumerate() {
+        message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::HostActionIdEntry {
+            index: index as u64,
+            host_id: host_id.as_ref().clone(),
+            action_key: Arc::new(action_key.as_ref().clone()),
+            request_key,
+        }));
+    }
+}
 
 /// A System that handles receiving and applying updates from the user application to the Cranium app.
 pub(crate) fn process_input_messages(
@@ -137,22 +344,52 @@ pub(crate) fn process_input_messages(
                 }));
             },
 
-            ApiInMsg::RegisterHostActionId { action_key, host_id } => {
-                match host_action_ids.as_mut() {
-                    Some(map) => {
-                        map.insert(host_id, action_key);
-                        #[cfg(feature = "logging")]
-                        log::debug!("Registered a Host ID for an Action key");
-                    }
-                    None => {
-                        // Never silent: this is the difference between "the host never gets an
-                        // ActionChosen" and "the host gets one it can interpret".
-                        #[cfg(feature = "logging")]
-                        log::error!(
-                            "Received a Host Action ID registration, but this app has no HostActionIdMap for NativeHostIdType - ignoring it, and ActionChosen messages will not be emitted."
-                        );
-                    }
+            ApiInMsg::RegisterHostActionId { action_key, host_id, request_key } => {
+                register_host_action_id(
+                    host_action_ids.as_deref_mut(),
+                    action_key,
+                    host_id,
+                    request_key,
+                    &mut message_queue,
+                );
+            },
+
+            ApiInMsg::RegisterHostActionIdBatch { pairs, request_key } => {
+                for (action_key, host_id) in pairs {
+                    register_host_action_id(
+                        host_action_ids.as_deref_mut(),
+                        action_key,
+                        host_id,
+                        request_key,
+                        &mut message_queue,
+                    );
                 }
+            },
+
+            ApiInMsg::UnregisterHostActionId { action_key, host_id, request_key } => {
+                unregister_host_action_id(
+                    host_action_ids.as_deref_mut(),
+                    action_key,
+                    host_id,
+                    request_key,
+                    &mut message_queue,
+                );
+            },
+
+            ApiInMsg::UnregisterHostActionIdBatch { pairs, request_key } => {
+                for (action_key, host_id) in pairs {
+                    unregister_host_action_id(
+                        host_action_ids.as_deref_mut(),
+                        action_key,
+                        host_id,
+                        request_key,
+                        &mut message_queue,
+                    );
+                }
+            },
+
+            ApiInMsg::ListHostActionIds { request_key } => {
+                list_host_action_ids(host_action_ids.as_deref(), request_key, &mut message_queue);
             },
 
             ApiInMsg::Ping => {
@@ -620,10 +857,31 @@ pub(crate) fn decision_requested_msg_handler<I: HostIdType + 'static>(
     });
 }
 
-#[derive(Default, Resource)]
+/// A bijection between the host's own Action ids and Cranium's Action keys.
+/// 
+/// The two maps are halves of one relation, and every mutation goes through the pair-level primitives
+/// below - neither half is ever written on its own. A half-edge left pointing at something that no
+/// longer points back is precisely the state that quietly turns one host id into two Actions (or one
+/// Action into two ids), and nothing looks wrong until a decision arrives under the wrong id.
+#[derive(Resource)]
 pub struct HostActionIdMap<I: HostIdType + 'static> {
-    pub(crate) key_to_host_id_map: HashMap<Arc<ActionKey>, Arc<I>>,
-    pub(crate) host_id_to_key_map: HashMap<Arc<I>, Arc<ActionKey>>,
+    /// One half-edge of the relation: Action key -> host id.
+    key_to_host_id_map: HashMap<Arc<ActionKey>, Arc<I>>,
+
+    /// The other half-edge: host id -> Action key.
+    host_id_to_key_map: HashMap<Arc<I>, Arc<ActionKey>>,
+}
+
+impl<I: HostIdType + 'static> Default for HostActionIdMap<I> {
+    /// Written by hand rather than derived: the map has no opinion about the id type, and deriving
+    /// would demand `I: Default` - which `NativeHostIdType` deliberately is not, since there is no
+    /// sensible "empty" host id.
+    fn default() -> Self {
+        Self {
+            key_to_host_id_map: HashMap::new(),
+            host_id_to_key_map: HashMap::new(),
+        }
+    }
 }
 
 impl<I: HostIdType + 'static> HostActionIdMap<I> {
@@ -631,8 +889,88 @@ impl<I: HostIdType + 'static> HostActionIdMap<I> {
         self.key_to_host_id_map.get(key)
     }
 
+    /// The inverse of [`HostActionIdMap::get_host_id`].
+    /// 
+    /// Only the bijection tests ask for this direction; production code goes Action key -> host id,
+    /// because that is the direction a decision travels. Test-only rather than shipped as an accessor
+    /// that nothing calls.
+    #[cfg(test)]
     pub fn get_action_key(&self, key: &I) -> Option<&Arc<ActionKey>> {
         self.host_id_to_key_map.get(key)
+    }
+
+    /// Every registered pairing, in unspecified order.
+    /// 
+    /// Iterates the Action-key direction, which is the bijection's canonical one; both directions hold
+    /// the same pairs by construction.
+    pub fn iter(&self) -> impl Iterator<Item = (&Arc<ActionKey>, &Arc<I>)> {
+        self.key_to_host_id_map.iter()
+    }
+
+    /// Writes both half-edges of one pairing, without looking for pairings it displaces.
+    /// 
+    /// This is the cheap path: two hash inserts, no lookups and no comparisons beyond what the
+    /// debug assertions below cost in a debug build. It is also the *only* place that writes either
+    /// map, which is what makes the bijection hold by construction instead of by everyone remembering
+    /// to update both sides.
+    /// 
+    /// The caller must have established that neither the id nor the key is currently paired with
+    /// anything else - [`HostActionIdMap::insert`] does exactly that, and is what most callers want.
+    /// Takes `Arc`s rather than owned values so that a bulk load can hand over handles it already
+    /// holds instead of re-creating them.
+    pub(crate) fn insert_pair_unchecked(&mut self, host_id: Arc<I>, action_key: Arc<ActionKey>) {
+        debug_assert!(
+            self.host_id_to_key_map
+                .get(&host_id)
+                .map(|paired_key| paired_key.as_ref() == action_key.as_ref())
+                .unwrap_or(true),
+            "insert_pair_unchecked: the host id was still paired with a different Action key"
+        );
+
+        debug_assert!(
+            self.key_to_host_id_map
+                .get(&action_key)
+                .map(|paired_id| paired_id.as_ref() == host_id.as_ref())
+                .unwrap_or(true),
+            "insert_pair_unchecked: the Action key was still paired with a different host id"
+        );
+
+        self.key_to_host_id_map
+            .insert(action_key.clone(), host_id.clone());
+
+        self.host_id_to_key_map
+            .insert(host_id, action_key);
+    }
+
+    /// Drops both half-edges of one pairing, without checking that the map holds it.
+    /// 
+    /// The complement of [`HostActionIdMap::insert_pair_unchecked`]: the caller must know the pairing
+    /// is present, or that neither half is. [`HostActionIdMap::remove`] is the checked version.
+    pub(crate) fn remove_pair_unchecked(&mut self, host_id: &I, action_key: &ActionKey) {
+        debug_assert_eq!(
+            self.host_id_to_key_map.contains_key(host_id),
+            self.key_to_host_id_map.contains_key(action_key),
+            "remove_pair_unchecked: exactly one half of the pairing was present"
+        );
+
+        debug_assert!(
+            self.host_id_to_key_map
+                .get(host_id)
+                .map(|paired_key| paired_key.as_ref() == action_key)
+                .unwrap_or(true),
+            "remove_pair_unchecked: the host id was paired with a different Action key"
+        );
+
+        debug_assert!(
+            self.key_to_host_id_map
+                .get(action_key)
+                .map(|paired_id| paired_id.as_ref() == host_id)
+                .unwrap_or(true),
+            "remove_pair_unchecked: the Action key was paired with a different host id"
+        );
+
+        self.host_id_to_key_map.remove(host_id);
+        self.key_to_host_id_map.remove(action_key);
     }
 
     /// Registers a (bijective) mapping from HostId (H) to an ActionKey (A). 
@@ -643,51 +981,86 @@ impl<I: HostIdType + 'static> HostActionIdMap<I> {
     /// Any insert(H, A) inserts a unique H->A mapping and a unique A->H mapping.
     /// An ActionKey can therefore be mapped to only one HostId and vice versa. 
     /// 
-    /// If either H or A are already mapped to something else, the old relationship will
-    /// be replaced and a warning log entry will be emitted for each affected 'direction'.
+    /// If either H or A are already mapped to something else, that pairing is removed whole and a
+    /// warning log entry is emitted for each affected 'direction'.
     /// 
     /// Generally speaking, this would ideally not happen at all, and if it does, 
     /// we'd expect to see warnings emitted for both H->A and A->H directions. 
     pub fn insert(&mut self, host_id: I, action_key: ActionKey) -> &mut Self {
-        let arc_action_key = Arc::new(action_key);
-        let arc_host_id = Arc::new(host_id);
+        let host_id = Arc::new(host_id);
+        let action_key = Arc::new(action_key);
 
-        self.key_to_host_id_map
-            .insert(arc_action_key.clone(), arc_host_id.clone())
-            .map(|old| {
+        // Re-pointing either side invalidates whatever pairing it was part of, and pairings only ever
+        // come out whole: if host 1 moves from "Eat" to "Sleep", leaving "Eat" -> 1 behind would make
+        // the map claim two Actions for one id, and a decision for "Eat" would reach the host as
+        // "Sleep".
+        if let Some(previous_key) = self.host_id_to_key_map.get(&host_id).cloned() {
+            if previous_key.as_ref() != action_key.as_ref() {
                 #[cfg(feature = "logging")]
                 log::warn!(
-                    "HostActionIdMap insert of ActionKey '{:?}'->'{:?}' is overwriting a previous HostId mapping '{:?}'",
-                    arc_action_key.as_ref(),
-                    arc_host_id.as_ref(),
-                    old,
-                )
-            }
-        );
+                    "HostActionIdMap insert of HostId '{:?}'->'{:?}' is dropping a previous ActionKey mapping '{:?}'",
+                    host_id.as_ref(),
+                    action_key.as_ref(),
+                    previous_key,
+                );
 
-        self.host_id_to_key_map
-            .insert(arc_host_id.clone(), arc_action_key.clone())
-            .map(|old| {
+                self.remove_pair_unchecked(host_id.as_ref(), previous_key.as_ref());
+            }
+        }
+
+        if let Some(previous_host) = self.key_to_host_id_map.get(&action_key).cloned() {
+            if previous_host.as_ref() != host_id.as_ref() {
                 #[cfg(feature = "logging")]
                 log::warn!(
-                    "HostActionIdMap insert of HostId '{:?}'->'{:?}' is overwriting a previous ActionKey mapping '{:?}'",
-                    arc_host_id.as_ref(),
-                    arc_action_key.as_ref(), 
-                    old,
-                )
+                    "HostActionIdMap insert of ActionKey '{:?}'->'{:?}' is dropping a previous HostId mapping '{:?}'",
+                    action_key.as_ref(),
+                    host_id.as_ref(),
+                    previous_host,
+                );
+
+                self.remove_pair_unchecked(previous_host.as_ref(), action_key.as_ref());
             }
-        );
+        }
+
+        self.insert_pair_unchecked(host_id, action_key);
+
         self
     }
 
     /// Unregisters a (bijective) mapping from HostId to an ActionKey.
-    pub fn remove(&mut self, host_id: &I, action_key: &ActionKey) -> (Option<Arc<ActionKey>>, Option<Arc<I>>) {
-        let keypop = self.host_id_to_key_map.remove(host_id);
-        let hostpop = self.key_to_host_id_map.remove(action_key);
-        (keypop, hostpop)
+    /// 
+    /// Only acts if the map holds *exactly* this pairing, in both directions. A mismatched call - a
+    /// stale id, a key that has since been re-pointed - changes nothing, rather than tearing two
+    /// unrelated pairings in half and leaving each pointing at something that no longer points back.
+    /// 
+    /// Returns whether a pairing was removed.
+    pub fn remove(&mut self, host_id: &I, action_key: &ActionKey) -> bool {
+        let pair_is_held = self
+            .host_id_to_key_map
+            .get(host_id)
+            .map(|mapped_key| mapped_key.as_ref() == action_key)
+            .unwrap_or(false)
+            && self
+                .key_to_host_id_map
+                .get(action_key)
+                .map(|mapped_id| mapped_id.as_ref() == host_id)
+                .unwrap_or(false);
+
+        if !pair_is_held {
+            #[cfg(feature = "logging")]
+            log::warn!(
+                "HostActionIdMap remove was asked to drop a pairing it does not hold (host id {:?}, Action key {:?}) - ignoring it.",
+                host_id,
+                action_key,
+            );
+            return false;
+        }
+
+        self.remove_pair_unchecked(host_id, action_key);
+
+        true
     }
 }
-
 pub fn decision_output_handler<I: HostIdType + cranium_ffi::HostIdRender + 'static + Into<NativeHostIdType>> (
     trigger: On<AiActionPickedEvent>,
     query: Query<&HostMapped<I>>,
@@ -848,6 +1221,446 @@ pub fn check_output_channel_for_clogs(
                 log::warn!(
                     "Cranium output channel clogged! Messages will not be produced until some have been received!"
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod host_action_id_map_test {
+    use super::*;
+
+    use cranium_core::bevy::platform::sync::Arc;
+
+    fn host(id: u64) -> NativeHostIdType {
+        NativeHostIdType::U64(id)
+    }
+
+    fn empty() -> HostActionIdMap<NativeHostIdType> {
+        HostActionIdMap::default()
+    }
+
+    #[test]
+    fn the_pair_primitives_move_both_half_edges_together() {
+        let mut map = empty();
+
+        // What `insert` does once it has cleared the way, and what a bulk load would call directly.
+        map.insert_pair_unchecked(Arc::new(host(1)), Arc::new("demo::Eat".to_string()));
+
+        assert_eq!(map.iter().count(), 1);
+        assert!(map.get_action_key(&host(1)).is_some());
+        assert!(map.get_host_id(&"demo::Eat".to_string()).is_some());
+
+        map.remove_pair_unchecked(&host(1), &"demo::Eat".to_string());
+
+        assert_eq!(map.iter().count(), 0);
+        assert!(map.get_action_key(&host(1)).is_none());
+        assert!(map.get_host_id(&"demo::Eat".to_string()).is_none());
+    }
+
+    #[test]
+    fn a_registered_pair_is_visible_from_both_directions() {
+        let mut map = empty();
+
+        map.insert(host(1), "demo::Eat".to_string());
+
+        assert_eq!(
+            map.get_action_key(&host(1)).map(|key| key.as_ref().as_str()),
+            Some("demo::Eat")
+        );
+        assert_eq!(
+            map.get_host_id(&"demo::Eat".to_string()).map(|id| id.as_ref().clone()),
+            Some(host(1))
+        );
+    }
+
+    #[test]
+    fn re_registering_replaces_both_directions() {
+        let mut map = empty();
+
+        map.insert(host(1), "demo::Eat".to_string());
+        map.insert(host(1), "demo::Sleep".to_string());
+
+        assert_eq!(
+            map.get_action_key(&host(1)).map(|key| key.as_ref().as_str()),
+            Some("demo::Sleep")
+        );
+        // The old key must not still point at the id, or a decision for it would be unanswerable.
+        assert!(map.get_host_id(&"demo::Eat".to_string()).is_none());
+    }
+
+    #[test]
+    fn removing_a_registered_pair_succeeds_and_clears_both_directions() {
+        let mut map = empty();
+        map.insert(host(1), "demo::Eat".to_string());
+
+        assert!(map.remove(&host(1), &"demo::Eat".to_string()));
+
+        assert!(map.get_action_key(&host(1)).is_none());
+        assert!(map.get_host_id(&"demo::Eat".to_string()).is_none());
+        assert_eq!(map.iter().count(), 0);
+    }
+
+    #[test]
+    fn removing_a_mismatched_pair_changes_nothing() {
+        let mut map = empty();
+        map.insert(host(1), "demo::Eat".to_string());
+        map.insert(host(2), "demo::Sleep".to_string());
+
+        // Host 1 does not map to "demo::Sleep", so this call names a pairing the map does not hold.
+        // Removing the two directions independently would tear both real pairings in half.
+        assert!(!map.remove(&host(1), &"demo::Sleep".to_string()));
+
+        assert_eq!(
+            map.get_action_key(&host(1)).map(|key| key.as_ref().as_str()),
+            Some("demo::Eat")
+        );
+        assert_eq!(
+            map.get_action_key(&host(2)).map(|key| key.as_ref().as_str()),
+            Some("demo::Sleep")
+        );
+        assert_eq!(map.iter().count(), 2);
+    }
+
+    #[test]
+    fn removing_an_unregistered_pair_reports_failure() {
+        let mut map = empty();
+
+        assert!(!map.remove(&host(7), &"demo::Nothing".to_string()));
+    }
+
+    #[test]
+    fn iterating_sees_every_registered_pair() {
+        let mut map = empty();
+        map.insert(host(1), "demo::Eat".to_string());
+        map.insert(host(2), "demo::Sleep".to_string());
+        map.insert(host(3), "demo::Work".to_string());
+
+        let mut keys: Vec<String> = map.iter().map(|(key, _)| key.as_ref().clone()).collect();
+        keys.sort();
+
+        assert_eq!(keys, vec!["demo::Eat", "demo::Sleep", "demo::Work"]);
+    }
+}
+
+#[cfg(test)]
+mod channel_lifecycle_test {
+    use super::*;
+
+    /// Serialises these tests: the channel slot is process-global, and they each install and uninstall.
+    fn test_guard() -> MutexGuard<'static, ()> {
+        static GUARD: OnceLock<Mutex<()>> = OnceLock::new();
+
+        GUARD
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn server() -> (
+        crossbeam_channel::Sender<ApiInMsg>,
+        crossbeam_channel::Receiver<ApiInMsg>,
+        crossbeam_channel::Sender<StagedApiOutMsg>,
+        crossbeam_channel::Receiver<StagedApiOutMsg>,
+    ) {
+        let (in_snd, in_rcv) = crossbeam_channel::bounded(4);
+        let (out_snd, out_rcv) = crossbeam_channel::bounded(4);
+
+        (in_snd, in_rcv, out_snd, out_rcv)
+    }
+
+    #[test]
+    fn a_call_with_no_server_reports_not_started() {
+        let _guard = test_guard();
+        retire();
+
+        assert_eq!(send_inbound(ApiInMsg::Ping), ApiStatus::NotStarted);
+    }
+
+    #[test]
+    fn a_call_into_a_live_server_is_accepted_and_delivered() {
+        let _guard = test_guard();
+        retire();
+
+        let (in_snd, in_rcv, _out_snd, out_rcv) = server();
+        assert!(install(in_snd, out_rcv));
+
+        assert_eq!(send_inbound(ApiInMsg::Ping), ApiStatus::Ok);
+        assert!(matches!(in_rcv.try_recv(), Ok(ApiInMsg::Ping)));
+
+        retire();
+    }
+
+    #[test]
+    fn a_second_server_is_refused_while_one_is_live() {
+        let _guard = test_guard();
+        retire();
+
+        let (in_snd, _in_rcv, _out_snd, out_rcv) = server();
+        assert!(install(in_snd, out_rcv));
+
+        let (second_in, _second_in_rcv, _second_out, second_out_rcv) = server();
+        assert!(!install(second_in, second_out_rcv));
+
+        retire();
+    }
+
+    #[test]
+    fn a_server_can_be_replaced_once_the_previous_one_is_released() {
+        let _guard = test_guard();
+        retire();
+
+        // The restart path: a host that stops the AI and starts it again must not panic.
+        let (in_snd, _in_rcv, _out_snd, out_rcv) = server();
+        assert!(install(in_snd, out_rcv));
+
+        retire();
+
+        let (in_snd, in_rcv, _out_snd, out_rcv) = server();
+        assert!(install(in_snd, out_rcv));
+
+        assert_eq!(send_inbound(ApiInMsg::Ping), ApiStatus::Ok);
+        assert!(matches!(in_rcv.try_recv(), Ok(ApiInMsg::Ping)));
+
+        retire();
+    }
+
+    #[test]
+    fn a_server_app_can_be_built_again_after_the_previous_one_stops() {
+        let _guard = test_guard();
+        retire();
+
+        {
+            // The same construction a host gets from `cranium_create_and_autorun`, minus the run loop.
+            let mut first = crate::configure_for_autorun(crate::create_app());
+            first.update();
+
+            // This is the moment `autorun` releases the channels: the app has stopped, and the host
+            // is allowed to start another one without restarting its own process.
+            retire();
+        }
+
+        let mut second = crate::configure_for_autorun(crate::create_app());
+        second.update();
+
+        retire();
+    }
+
+    #[test]
+    fn stopping_a_server_leaves_what_it_already_sent_readable() {
+        let _guard = test_guard();
+        retire();
+
+        let (in_snd, _in_rcv, out_snd, out_rcv) = server();
+        assert!(install(in_snd, out_rcv));
+
+        out_snd.send(StagedApiOutMsg::Pong).unwrap();
+
+        retire();
+
+        // New work is refused...
+        assert_eq!(send_inbound(ApiInMsg::Ping), ApiStatus::NotStarted);
+
+        // ...but a host still draining messages finds the last ones instead of losing them.
+        let receiver = outbound_receiver().expect("the outbound half should survive a stop");
+        assert!(matches!(receiver.try_recv(), Ok(StagedApiOutMsg::Pong)));
+    }
+
+    #[test]
+    fn a_full_queue_is_reported_rather_than_blocking() {
+        let _guard = test_guard();
+        retire();
+
+        // A rendezvous channel has no room to accept anything without a reader.
+        let (in_snd, _in_rcv) = crossbeam_channel::bounded(0);
+        let (_out_snd, out_rcv) = crossbeam_channel::bounded(4);
+        assert!(install(in_snd, out_rcv));
+
+        assert_eq!(send_inbound(ApiInMsg::Ping), ApiStatus::QueueFull);
+
+        retire();
+    }
+
+    #[test]
+    fn a_closed_channel_is_reported_as_closed() {
+        let _guard = test_guard();
+        retire();
+
+        let (in_snd, in_rcv) = crossbeam_channel::bounded(4);
+        let (_out_snd, out_rcv) = crossbeam_channel::bounded(4);
+        assert!(install(in_snd, out_rcv));
+
+        drop(in_rcv);
+
+        assert_eq!(send_inbound(ApiInMsg::Ping), ApiStatus::ChannelClosed);
+
+        retire();
+    }
+}
+
+#[cfg(test)]
+mod registration_ack_test {
+    use super::*;
+
+    /// Builds the smallest app that can run the inbound handler and the outbound pump.
+    /// 
+    /// `with_registry` decides whether the app has a `HostActionIdMap` at all - which is exactly the
+    /// difference between an acknowledgement and a refusal.
+    fn app(with_registry: bool) -> (
+        App,
+        crossbeam_channel::Sender<ApiInMsg>,
+        crossbeam_channel::Receiver<StagedApiOutMsg>,
+    ) {
+        let mut app = App::new();
+
+        let (in_snd, in_rcv) = crossbeam_channel::bounded(8);
+        let (out_snd, out_rcv) = crossbeam_channel::bounded(8);
+
+        app.insert_resource(ApiInputChannel { receiver: in_rcv });
+        app.insert_resource(ApiInputChannelMock { sender: in_snd });
+        app.insert_resource(ApiOutputChannel { sender: out_snd });
+        app.insert_resource(ContextFfiSettings::default());
+        app.insert_resource(BlobSweepSchedule::default());
+
+        if with_registry {
+            app.insert_resource(HostActionIdMap::<NativeHostIdType>::default());
+        }
+
+        app.add_message::<QueuedApiOutMessage>();
+        app.add_message::<cranium_core::events::NoDecisionMessage>();
+        app.add_message::<DecisionRequestedMsg<NativeHostIdType>>();
+        app.add_message::<HostEntityRequestRemovalMessage<NativeHostIdType>>();
+        app.add_message::<crate::spawn::HostSpawnRequestMsg<NativeHostIdType>>();
+
+        app.add_systems(Update, (process_input_messages, process_queued_output_messages::<10>).chain());
+
+        // Handed back out through the mock resource: that resource is the injection point tests are
+        // meant to use, and reading it here is what keeps it from being a write-only field.
+        let in_snd = app.world().resource::<ApiInputChannelMock>().sender.clone();
+
+        (app, in_snd, out_rcv)
+    }
+
+    fn drain(receiver: &crossbeam_channel::Receiver<StagedApiOutMsg>) -> Vec<StagedApiOutMsg> {
+        receiver.try_iter().collect()
+    }
+
+    #[test]
+    fn a_registration_is_acknowledged_with_its_request_key() {
+        let (mut app, in_snd, out_rcv) = app(true);
+
+        in_snd
+            .send(ApiInMsg::RegisterHostActionId {
+                action_key: "demo::Eat".to_string(),
+                host_id: NativeHostIdType::U64(42),
+                request_key: 7,
+            })
+            .unwrap();
+
+        app.update();
+
+        let messages = drain(&out_rcv);
+
+        match messages.as_slice() {
+            [StagedApiOutMsg::HostActionIdRegistered { host_id, request_key }] => {
+                assert_eq!(host_id, &NativeHostIdType::U64(42));
+                assert_eq!(request_key, &7);
+            }
+            other => panic!("expected one acknowledgement, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn a_registration_without_a_registry_is_refused_rather_than_ignored() {
+        let (mut app, in_snd, out_rcv) = app(false);
+
+        in_snd
+            .send(ApiInMsg::RegisterHostActionId {
+                action_key: "demo::Eat".to_string(),
+                host_id: NativeHostIdType::U64(42),
+                request_key: 7,
+            })
+            .unwrap();
+
+        app.update();
+
+        let messages = drain(&out_rcv);
+
+        match messages.as_slice() {
+            [StagedApiOutMsg::HostActionIdRejected { host_id, request_key, comment }] => {
+                assert_eq!(host_id, &NativeHostIdType::U64(42));
+                assert_eq!(request_key, &7);
+                assert!(!comment.is_empty());
+            }
+            other => panic!("expected one refusal, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn unregistering_reports_whether_the_pair_was_actually_there() {
+        let (mut app, in_snd, out_rcv) = app(true);
+
+        in_snd
+            .send(ApiInMsg::UnregisterHostActionId {
+                action_key: "demo::NeverRegistered".to_string(),
+                host_id: NativeHostIdType::U64(1),
+                request_key: 9,
+            })
+            .unwrap();
+
+        app.update();
+
+        let messages = drain(&out_rcv);
+
+        match messages.as_slice() {
+            [StagedApiOutMsg::HostActionIdUnregistered { was_registered, request_key, .. }] => {
+                assert!(!was_registered, "nothing was registered, so nothing could be withdrawn");
+                assert_eq!(request_key, &9);
+            }
+            other => panic!("expected one withdrawal reply, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn an_enumeration_announces_its_size_before_its_entries() {
+        let (mut app, in_snd, out_rcv) = app(true);
+
+        in_snd
+            .send(ApiInMsg::RegisterHostActionIdBatch {
+                pairs: vec![
+                    ("demo::Eat".to_string(), NativeHostIdType::U64(1)),
+                    ("demo::Sleep".to_string(), NativeHostIdType::U64(2)),
+                ],
+                request_key: 3,
+            })
+            .unwrap();
+
+        in_snd.send(ApiInMsg::ListHostActionIds { request_key: 4 }).unwrap();
+
+        app.update();
+
+        let messages = drain(&out_rcv);
+
+        // Two acknowledgements for the batch, then the header and its two entries.
+        assert_eq!(messages.len(), 5, "got {:?}", messages);
+
+        match &messages[2] {
+            StagedApiOutMsg::HostActionIdsListed { request_key, count } => {
+                assert_eq!(request_key, &4);
+                assert_eq!(count, &2);
+            }
+            other => panic!("expected the enumeration header, got {:?}", other),
+        }
+
+        let entries: Vec<&StagedApiOutMsg> = messages[3..].iter().collect();
+
+        for (index, entry) in entries.iter().enumerate() {
+            match entry {
+                StagedApiOutMsg::HostActionIdEntry { index: reported, request_key, .. } => {
+                    assert_eq!(reported, &(index as u64));
+                    assert_eq!(request_key, &4);
+                }
+                other => panic!("expected an entry, got {:?}", other),
             }
         }
     }

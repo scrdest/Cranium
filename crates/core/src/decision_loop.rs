@@ -143,7 +143,7 @@ fn consideration_adjustment(
     }
     
     // Division by zero workaround.
-    if num_considerations <= 0 {
+    if num_considerations == 0 {
         return score
     }
 

@@ -18,9 +18,11 @@ pub mod context;
 pub mod blob;
 pub mod ffi_trait;
 pub(crate) mod host_id;
+pub mod status;
 
 pub use types::*;
 pub use context::*;
 pub use blob::*;
 pub use ffi_trait::*;
 pub use host_id::{HostIdType, TrivialHostIdType, NativeHostIdType, HostMapped};
+pub use status::*;

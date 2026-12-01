@@ -29,11 +29,11 @@ impl From<(bevy::prelude::Entity, String)> for EntityIdentifier {
     }
 }
 
-impl Into<bevy::prelude::Entity> for EntityIdentifier {
-    fn into(self) -> bevy::prelude::Entity {
-        match self {
-            Self::Entity(e) => e,
-            Self::EntityAndName(e, _) => e,
+impl From<EntityIdentifier> for bevy::prelude::Entity {
+    fn from(value: EntityIdentifier) -> Self {
+        match value {
+            EntityIdentifier::Entity(e) => e,
+            EntityIdentifier::EntityAndName(e, _) => e,
         }
     }
 }

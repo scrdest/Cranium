@@ -345,3 +345,49 @@ impl Plugin for CraniumPlugin {
         }
     }
 }
+
+#[cfg(test)]
+mod builder_test {
+    use super::*;
+
+    /// A builder with exactly the given dispatch backends turned on.
+    fn with_backends(observer: bool, message: bool, tracker: bool) -> CraniumPluginBuilder {
+        let mut builder = CraniumPluginBuilder::default();
+
+        builder.set_include_simple_observer_dispatch(observer);
+        builder.set_include_simple_message_dispatch(message);
+        builder.set_include_actiontracker_dispatch(tracker);
+
+        builder
+    }
+
+    #[test]
+    fn a_single_dispatch_backend_is_accepted() {
+        assert!(with_backends(false, false, true).build().is_ok());
+        assert!(with_backends(true, false, false).build().is_ok());
+        assert!(with_backends(false, true, false).build().is_ok());
+    }
+
+    #[test]
+    fn more_than_one_dispatch_backend_is_refused() {
+        // Every pair, because the check is a count rather than a specific combination - and the
+        // failure mode it prevents (double-booking every callback) is not something a user would
+        // notice until their Actions started running twice.
+        for (observer, message, tracker) in [(true, true, false), (true, false, true), (false, true, true)] {
+            assert!(
+                matches!(
+                    with_backends(observer, message, tracker).build(),
+                    Err(CraniumPluginError::MutuallyExclusiveConfigOptions(_))
+                ),
+                "expected a refusal for observer={observer}, message={message}, tracker={tracker}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_dispatch_backend_is_accepted() {
+        // Deliberately allowed, not an error: a host with its own dispatch pipeline needs none of
+        // ours. The plugin warns instead, because the other explanation is that you simply forgot.
+        assert!(with_backends(false, false, false).build().is_ok());
+    }
+}

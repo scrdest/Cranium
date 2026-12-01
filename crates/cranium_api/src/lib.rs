@@ -18,6 +18,8 @@ pub mod context_payload;
 pub(crate) mod heartbeat;
 pub(crate) mod plugin;
 pub(crate) mod spawn;
+
+#[cfg(feature = "register_common_types")]
 pub(crate) mod type_registrations;
 
 pub use api::*;

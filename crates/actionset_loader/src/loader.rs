@@ -377,7 +377,8 @@ impl<B: ActionSetLoaderBackend + Default> cranium_core::bevy::app::Plugin for Ac
 
 #[cfg(test)]
 mod tests {
-    use cranium_core::bevy::{app::ScheduleRunnerPlugin, prelude::*};
+    use cranium_core::bevy::app::ScheduleRunnerPlugin;
+
     use cranium_core::bevy::asset::{io::AssetSourceBuilder};
     use crate::ron_support::RonActionSetLoader;
     use crate::yaml_support::YamlActionSetLoader;

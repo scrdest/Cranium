@@ -9,7 +9,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::prelude::*;
 use bevy::platform::prelude::{String, ToOwned};
 use bevy::platform::sync::Arc;
-use crate::reinit::{world_structure_changed, CraniumWorldStructureVersion};
+use crate::reinit::world_structure_changed;
 use crate::schedule;
 use crate::types::{self, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
 use crate::identifiers::ContextFetcherIdentifier;
@@ -167,18 +167,6 @@ impl AcceptsContextFetcherRegistrations for World {
 }
 
 pub fn reinit_cf_queries(world: &mut World) {
-    // Stamp first: if a refresh panics, we don't want to re-enter it forever.
-    let generation = world.archetypes().generation();
-    
-    match world.get_resource_mut::<CraniumWorldStructureVersion>() {
-        Some(mut v) => v.0 = generation,
-        None => {
-            let mut new_rsc = CraniumWorldStructureVersion::from_world(world);
-            new_rsc.0 = generation;
-            world.insert_resource(new_rsc);
-        }
-    }
-
     // Clone handles out so no borrow of world-held resources is live during init.
     let cfs: Vec<_> = world
         .resource::<crate::context_fetchers::ContextFetcherKeyToSystemMap>()
@@ -188,25 +176,7 @@ pub fn reinit_cf_queries(world: &mut World) {
         .collect()
     ;
 
-    let cell = world.as_unsafe_world_cell();
-
-    // SAFETY: This is an Exclusive System, so we are the only one with World access, 
-    //         and we are the only ones with a lock on the initialized System.
-    //         We only really need this to bypass a silly borrow-check on the reference.
-    unsafe {
-        for (_key, sys) in cfs {
-            match sys.write() {
-                Ok(mut s) => { 
-                    s.initialize(cell.world_mut()); 
-                }
-
-                Err(_e) => { 
-                    #[cfg(feature = "logging")]
-                    bevy::log::error!("CF {:?} lock poisoned, skipping ({:?})", _key, _e); 
-                }
-            }
-        }
-    }
+    crate::reinit::initialize_registered_systems(world, "CF", cfs);
 }
 
 pub struct ContextFetcherPlugin;

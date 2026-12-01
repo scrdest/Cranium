@@ -41,8 +41,24 @@ pub struct FFIDespawnRequest<I: Into<NativeHostIdType> + TriviallyFFIReadable + 
     pub host_id: I,
 }
 
-pub type FFISpawnRequestBatch<T> = FFIVec<FFISpawnRequest<T>>;
-pub type FFIDespawnRequestBatch<T> = FFIVec<FFIDespawnRequest<T>>;
+/// One target of a batched decision request.
+/// 
+/// `request_key` rides on the item rather than on the call, because that is what `ActionChosen` and
+/// `NoActionChosen` are correlated by, and one batch may legitimately carry several keys.
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct FFIDecisionRequest<I: Into<NativeHostIdType> + TriviallyFFIReadable + Clone> {
+    pub host_id: I,
+    pub request_key: RequestKey,
+}
+
+/// One (Action key, host id) pairing for batched registration or unregistration.
+#[repr(C)]
+#[derive(Debug, Clone)]
+pub struct FFIActionIdPair<I: Into<NativeHostIdType> + TriviallyFFIReadable + Clone> {
+    pub action_key: FFIRawString,
+    pub host_id: I,
+}
 
 
 /// Turns a normal Rust &str into Cranium's FFI-friendly representation.
@@ -212,6 +228,40 @@ pub enum ApiInMsg {
         action_key: String,
         /// Whatever your application calls this Action.
         host_id: NativeHostIdType,
+        /// Echoed back in the acknowledgement, so a burst of registrations can be matched to replies
+        /// without relying on the pairs themselves.
+        request_key: RequestKey,
+    },
+
+    /// Withdraws a pairing declared by [`ApiInMsg::RegisterHostActionId`].
+    /// 
+    /// Only removes the pair if the map holds exactly this pairing; a mismatch (the id or the key
+    /// currently belongs to something else) changes nothing and says so in the reply. Half-removing a
+    /// two-way mapping would leave entries pointing at keys that no longer point back.
+    UnregisterHostActionId {
+        action_key: String,
+        host_id: NativeHostIdType,
+        request_key: RequestKey,
+    },
+
+    /// Registers several pairings in one message. Answered with one acknowledgement per pair.
+    RegisterHostActionIdBatch {
+        pairs: Vec<(String, NativeHostIdType)>,
+        request_key: RequestKey,
+    },
+
+    /// Withdraws several pairings in one message. Answered with one reply per pair.
+    UnregisterHostActionIdBatch {
+        pairs: Vec<(String, NativeHostIdType)>,
+        request_key: RequestKey,
+    },
+
+    /// Asks for the current contents of the Action ID registry.
+    /// 
+    /// Answered with `HostActionIdsListed` (carrying the total) followed by one `HostActionIdEntry`
+    /// per pair, so the host can size whatever it is filling in before the entries arrive.
+    ListHostActionIds {
+        request_key: RequestKey,
     },
 }
 
@@ -234,7 +284,9 @@ pub enum ApiOutMsg {
     /// The core output of Cranium - selected an Action for some AI Agent. 
     ActionChosen {
         host_agent_id: NativeHostIdType, 
-        host_action_id: NativeHostIdType, // TODO: review
+        /// The host's own id for the chosen Action - `HostActionIdMap` resolving the Action key
+        /// back into whatever id the host registered it under.
+        host_action_id: NativeHostIdType,
         /// The serialized `Context`, as a handle into the blob store.
         /// 
         /// Not a `Context`: that is a type-erased hash map with no stable layout, so passing it 
@@ -269,6 +321,40 @@ pub enum ApiOutMsg {
         format: u16,
         mode: u16,
         supported_mask: u32,
+    },
+
+    /// A pairing was stored. Confirms storage, not resolvability - see `StagedApiOutMsg`.
+    HostActionIdRegistered {
+        host_id: NativeHostIdType,
+        request_key: RequestKey,
+    },
+
+    /// A pairing was withdrawn; `was_registered` is false when this exact pair was not in the map.
+    HostActionIdUnregistered {
+        host_id: NativeHostIdType,
+        request_key: RequestKey,
+        was_registered: bool,
+    },
+
+    /// A registration or unregistration was refused; `comment` says why.
+    HostActionIdRejected {
+        host_id: NativeHostIdType,
+        request_key: RequestKey,
+        comment: FfiBlob,
+    },
+
+    /// Header for an enumeration: `count` entries follow.
+    HostActionIdsListed {
+        request_key: RequestKey,
+        count: u64,
+    },
+
+    /// One entry of an enumeration; `index` counts from 0.
+    HostActionIdEntry {
+        index: u64,
+        host_id: NativeHostIdType,
+        action_key: FfiBlob,
+        request_key: RequestKey,
     },
 
 }
@@ -336,7 +422,9 @@ pub enum StagedApiOutMsg {
     /// The core output of Cranium - selected an Action for some AI Agent. 
     ActionChosen {
         host_agent_id: NativeHostIdType, 
-        host_action_id: NativeHostIdType, // TODO: review
+        /// The host's own id for the chosen Action - `HostActionIdMap` resolving the Action key
+        /// back into whatever id the host registered it under.
+        host_action_id: NativeHostIdType,
         /// Already encoded and stored: the decision handler is the last place that has the marker
         /// registry, the type registry and the host-id registry in hand, so it serializes there and
         /// passes only a handle along the channel. This type stays out of `repr(C)`, so nothing here
@@ -368,6 +456,48 @@ pub enum StagedApiOutMsg {
         supported_mask: u32,
     },
 
+    /// A pairing from [`ApiInMsg::RegisterHostActionId`] (or its batch form) was stored.
+    /// 
+    /// This confirms storage, not resolvability: an ActionSet may not have loaded yet, and a key that
+    /// no template ever uses is still a legal key. What it does catch is everything that would
+    /// otherwise be silent - a server with no registry, or a key mangled on the way in.
+    /// 
+    /// The pair is identified by `request_key` + `host_id`; the Action key is not echoed back, because
+    /// the host is the one that sent it and a reply that carries it would hand out a payload the host
+    /// would then be obliged to release.
+    HostActionIdRegistered {
+        host_id: NativeHostIdType,
+        request_key: RequestKey,
+    },
+
+    /// A pairing was withdrawn. `was_registered` is false when the map did not hold this exact pair.
+    HostActionIdUnregistered {
+        host_id: NativeHostIdType,
+        request_key: RequestKey,
+        was_registered: bool,
+    },
+
+    /// A registration or unregistration was refused, with a reason in `comment`.
+    HostActionIdRejected {
+        host_id: NativeHostIdType,
+        request_key: RequestKey,
+        comment: Arc<String>,
+    },
+
+    /// Header for an enumeration: `count` entries follow, in order.
+    HostActionIdsListed {
+        request_key: RequestKey,
+        count: u64,
+    },
+
+    /// One entry of an enumeration. `index` counts from 0.
+    HostActionIdEntry {
+        index: u64,
+        host_id: NativeHostIdType,
+        action_key: Arc<String>,
+        request_key: RequestKey,
+    },
+
 }
 
 impl Into<ApiOutMsg> for StagedApiOutMsg {
@@ -394,6 +524,30 @@ impl Into<ApiOutMsg> for StagedApiOutMsg {
 
             Self::ContextFfiNegotiated { format, mode, supported_mask } => {
                 ApiOutMsg::ContextFfiNegotiated { format, mode, supported_mask }
+            },
+            Self::HostActionIdRegistered { host_id, request_key } => {
+                ApiOutMsg::HostActionIdRegistered { host_id, request_key }
+            },
+            Self::HostActionIdUnregistered { host_id, request_key, was_registered } => {
+                ApiOutMsg::HostActionIdUnregistered { host_id, request_key, was_registered }
+            },
+            Self::HostActionIdRejected { host_id, request_key, comment } => {
+                ApiOutMsg::HostActionIdRejected {
+                    host_id,
+                    request_key,
+                    comment: crate::blob::BlobStore::store_text(&comment).resolve(),
+                }
+            },
+            Self::HostActionIdsListed { request_key, count } => {
+                ApiOutMsg::HostActionIdsListed { request_key, count }
+            },
+            Self::HostActionIdEntry { index, host_id, action_key, request_key } => {
+                ApiOutMsg::HostActionIdEntry {
+                    index,
+                    host_id,
+                    action_key: crate::blob::BlobStore::store_text(&action_key).resolve(),
+                    request_key,
+                }
             },
             Self::NoActionChosen { host_agent_id, request_key, comment } => {
                 ApiOutMsg::NoActionChosen { 

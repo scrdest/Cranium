@@ -35,7 +35,7 @@ use std::{time::Duration};
 
 // We'll reuse the types from the Rust library to avoid redeclaring; the example already needed to build 
 // cranium_api because of how Cargo examples work, but in a real example we don't quite need this.
-use cranium_ffi::{ApiOutMsg, FFIOption, RequestKey};
+use cranium_ffi::{ApiOutMsg, ApiStatus, FFIOption, RequestKey};
 
 
 // Bindings to the relevant functions in the DLL.
@@ -44,39 +44,42 @@ use cranium_ffi::{ApiOutMsg, FFIOption, RequestKey};
 #[cfg_attr(target_os = "linux", link(name = "cranium_api", kind = "dylib"))]
 #[cfg_attr(target_os = "android", link(name = "cranium_api", kind = "dylib"))]
 #[cfg_attr(target_os = "macos", link(name = "target/debug/deps/cranium_api.dylib", kind = "dylib"))]
+// Declares the whole C surface; this demo only exercises part of it.
+#[allow(dead_code)]
 unsafe extern "C" {
     safe fn cranium_api_version() -> u32;
     safe fn cranium_context_formats_supported() -> u32;
-    safe fn cranium_write_context_ffi_preferences(format: u16, mode: u16) -> bool;
+    safe fn cranium_write_context_ffi_preferences(format: u16, mode: u16) -> ApiStatus;
     safe fn cranium_blob_release(blob_id: u64) -> bool;
     safe fn cranium_blob_live_count() -> u64;
     safe fn cranium_create_and_autorun();
-    safe fn cranium_shutdown();
+    safe fn cranium_shutdown() -> ApiStatus;
     safe fn cranium_keepalive();
     safe fn cranium_await_message() -> FFIOption<ApiOutMsg>;
     safe fn cranium_try_get_message_with_default_timeout() -> FFIOption<ApiOutMsg>;
     safe fn cranium_try_get_message_with_timeout(timeout_milliseconds: u32) -> FFIOption<ApiOutMsg>;
-    safe fn cranium_write_ping() -> bool;
-    safe fn cranium_request_spawn_u64(host_id: u64, components: *const core::ffi::c_char, request_key: RequestKey);
-    safe fn cranium_request_spawn_u32(host_id: u32, components: *const core::ffi::c_char, request_key: RequestKey);
-    safe fn cranium_request_spawn_i64(host_id: i64, components: *const core::ffi::c_char, request_key: RequestKey);
-    safe fn cranium_request_spawn_i32(host_id: i32, components: *const core::ffi::c_char, request_key: RequestKey);
-    safe fn cranium_request_spawn_batch_u64(batch: cranium_ffi::FFISpawnRequestBatch<u64>, request_key: RequestKey);
-    safe fn cranium_request_spawn_batch_u32(batch: cranium_ffi::FFISpawnRequestBatch<u32>, request_key: RequestKey);
-    safe fn cranium_request_spawn_batch_i64(batch: cranium_ffi::FFISpawnRequestBatch<i64>, request_key: RequestKey);
-    safe fn cranium_request_spawn_batch_i32(batch: cranium_ffi::FFISpawnRequestBatch<i32>, request_key: RequestKey);
-    safe fn cranium_request_despawn_u64(host_id: u64, request_key: RequestKey);
-    safe fn cranium_request_despawn_u32(host_id: u32, request_key: RequestKey);
-    safe fn cranium_request_despawn_i64(host_id: i64, request_key: RequestKey);
-    safe fn cranium_request_despawn_i32(host_id: i32, request_key: RequestKey);
-    safe fn cranium_request_despawn_batch_u64(batch: cranium_ffi::FFIDespawnRequestBatch<u64>, request_key: RequestKey);
-    safe fn cranium_request_despawn_batch_u32(batch: cranium_ffi::FFIDespawnRequestBatch<u32>, request_key: RequestKey);
-    safe fn cranium_request_despawn_batch_i64(batch: cranium_ffi::FFIDespawnRequestBatch<i64>, request_key: RequestKey);
-    safe fn cranium_request_despawn_batch_i32(batch: cranium_ffi::FFIDespawnRequestBatch<i32>, request_key: RequestKey);
-    safe fn cranium_request_decision_u64(host_id: u64, request_key: RequestKey);
-    safe fn cranium_request_decision_u32(host_id: u32, request_key: RequestKey);
-    safe fn cranium_request_decision_i64(host_id: i64, request_key: RequestKey);
-    safe fn cranium_request_decision_i32(host_id: i32, request_key: RequestKey);
+    safe fn cranium_write_ping() -> ApiStatus;
+    safe fn cranium_request_spawn_u64(host_id: u64, components: *const core::ffi::c_char, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_spawn_u32(host_id: u32, components: *const core::ffi::c_char, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_spawn_i64(host_id: i64, components: *const core::ffi::c_char, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_spawn_i32(host_id: i32, components: *const core::ffi::c_char, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_spawn_batch_u64(items: *const cranium_ffi::FFISpawnRequest<u64>, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_spawn_batch_u32(items: *const cranium_ffi::FFISpawnRequest<u32>, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_spawn_batch_i64(items: *const cranium_ffi::FFISpawnRequest<i64>, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_spawn_batch_i32(items: *const cranium_ffi::FFISpawnRequest<i32>, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_despawn_u64(host_id: u64, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_despawn_u32(host_id: u32, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_despawn_i64(host_id: i64, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_despawn_i32(host_id: i32, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_despawn_batch_u64(items: *const u64, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_despawn_batch_u32(items: *const u32, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_despawn_batch_i64(items: *const i64, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_despawn_batch_i32(items: *const i32, count: usize, request_key: RequestKey, out_queued: *mut u64) -> ApiStatus;
+    safe fn cranium_request_decision_u64(host_id: u64, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_decision_u32(host_id: u32, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_decision_i64(host_id: i64, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_decision_i32(host_id: i32, request_key: RequestKey) -> ApiStatus;
+    safe fn cranium_request_decision_batch_u64(items: *const cranium_ffi::FFIDecisionRequest<u64>, count: usize, out_queued: *mut u64) -> ApiStatus;
 }
 
 /// A trivial Rusty wrapper for the extern function to make thread::spawn happy.
@@ -186,16 +189,19 @@ fn main() {
     let requested_mode = cranium_ffi::ContextFfiMode::Full.tag();
 
     println!("Declaring context FFI preferences: JSON / Full...");
-    if !cranium_write_context_ffi_preferences(requested, requested_mode) {
-        println!("  failed to send preferences (is the server still starting?)");
+
+    let negotiated = cranium_write_context_ffi_preferences(requested, requested_mode);
+    if !negotiated.is_ok() {
+        println!("  failed to send preferences - {:?} (is the server still starting?)", negotiated);
     }
 
     while !cranium_thread.is_finished() {
         thread::sleep(Duration::from_secs(5));
         println!("Slept for 5s, now at {:?}", start_time.elapsed());
-        let wrote_ping = cranium_write_ping();
-        if wrote_ping {
-            println!("Sent a ping");
+        let pinged = cranium_write_ping();
+        match pinged {
+            ApiStatus::Ok => println!("Sent a ping"),
+            other => println!("Could not ping the server - {:?}", other),
         }
 
         let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
@@ -228,7 +234,9 @@ fn main() {
                 ) 
             };
 
-            let c_batch = cranium_ffi::FFIVec::from(vec![
+            // A batch is borrowed, not handed over: Cranium reads these during the call and never
+            // frees them, so this array stays ours and goes out of scope normally.
+            let batch = [
                 cranium_ffi::FFISpawnRequest {
                     host_id: 4,
                     components: payload_one,
@@ -237,14 +245,43 @@ fn main() {
                     host_id: 5,
                     components: payload_two,
                 }
-            ]);
+            ];
 
-            let batchsize = c_batch.len();
+            let batchsize = batch.len();
+            let mut queued = 0u64;
 
-            cranium_request_spawn_batch_u64(c_batch, 1);
+            let status = cranium_request_spawn_batch_u64(batch.as_ptr(), batch.len(), 1, &mut queued);
+
+            println!("Spawn batch status: {:?}, queued: {}", status, queued);
             
             // We send multiple requests batched, so we'll await for confirmation from the whole lot.
             for _ in 0..batchsize {
+                let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
+                if let Some(msg) = maybe_msg {
+                    handle_message(&msg);
+                }
+            }
+
+            // Decisions batch the same way, except each target carries its own request key - the
+            // replies come back individually, and that key is what tells them apart.
+            println!("Sending a decision batch for IDs=[4, 5] (u64) request...");
+
+            let decisions = [
+                cranium_ffi::FFIDecisionRequest { host_id: 4u64, request_key: 100 },
+                cranium_ffi::FFIDecisionRequest { host_id: 5u64, request_key: 101 },
+            ];
+
+            let mut queued = 0u64;
+
+            let status = cranium_request_decision_batch_u64(
+                decisions.as_ptr(),
+                decisions.len(),
+                &mut queued,
+            );
+
+            println!("Decision batch status: {:?}, queued: {}", status, queued);
+
+            for _ in 0..decisions.len() {
                 let maybe_msg: Option<ApiOutMsg> = cranium_try_get_message_with_default_timeout().into();
                 if let Some(msg) = maybe_msg {
                     handle_message(&msg);

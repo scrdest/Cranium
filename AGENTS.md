@@ -131,7 +131,7 @@ _localdocs/                GITIGNORED journal: _notes.txt, _todos.txt, strategic
 | `smart_object.rs` | `ActionSetStore` (Resource, name→ActionSet) and `SmartObjects` (Component, list of keys). Design rationale in comments — worth reading. |
 | `lods.rs` | LOD levels + `AILevelOfDetail` component. |
 | `schedule.rs` | `CraniumSet` stage enum + opaque host-facing `CraniumAiStartupStage`/`CraniumAiUpdateStage`. |
-| `reinit.rs` | archetype-generation tracking + `reinit_registries()` (see landmines: likely unused). |
+| `reinit.rs` | archetype-generation tracking (`CraniumWorldStructureVersion`, `world_structure_changed`) plus the two helpers every registry refresh goes through: `stamp_world_structure_version()` and `initialize_registered_systems()`. |
 | `pawn.rs` | `Pawn(Option<Entity>)`, `PawnRef`. |
 | `types.rs` | All type aliases (`CraniumList`, `CraniumKvMap`, `CraniumRwLock`, `ActionScore`, …) + `std`/`nostd` split. **Change container types here, nowhere else.** |
 | `identifiers.rs` | `ContextFetcherIdentifier`, `CurveIdentifier`, `ConsiderationIdentifier` newtypes. |
@@ -148,7 +148,11 @@ _localdocs/                GITIGNORED journal: _notes.txt, _todos.txt, strategic
   `ActionSetAssetPlugin<B>`, and `LoadActionSetRequest` / `ActionSetLoaded` /
   `ActionSetLoadingTimeout` events with a 2s timeout poll in `First`.
   `test_assets/simpleagent.{json,ron,yaml}` are the canonical serialized-format examples.
-- **`crates/cranium_api/`** — AI-Server mode.
+- **`crates/cranium_api/`** — AI-Server mode. Every C entry point returns `ApiStatus`
+  (`Ok`/`NotStarted`/`ChannelClosed`/`InvalidArgument`/`QueueFull`) rather than `bool`, because a host
+  has to tell "not up yet, retry" from "gone, restart". Batched calls take a borrowed
+  `const T* + count` (Cranium never frees the host's array) and report how many items they accepted
+  through an out-parameter. Sends never block: a full queue is `QueueFull` and the message is dropped.
   - `api.rs`: `create_app`/`configure_for_autorun`/`create_and_autorun`, `request_spawn(_batch)`,
     `request_despawn(_batch)`, `request_decision`, `shutdown`, `write_ping`, `await_message`,
     and the `#[unsafe(no_mangle)] extern "C"` exports. A macro generates the
@@ -299,22 +303,25 @@ Verified observations — treat as the "don't step here" list:
    marker registry, type registry and host-id registry together, so it encodes there
    (`cranium_api::context_payload`) and stores the bytes in `cranium-ffi`'s generational
    `BlobStore`. The host reads them with the blob accessors and must `cranium_blob_release`
-   them. Consequence for maintainers: `Context`'s own `#[repr(C)]` is vestigial — it is a
-   `ReflectMap` containing a `HashMap`, and nothing relying on that attribute should be added.
-2. **`CraniumPlugin` does NOT add `BasicReflectTypemarkersPlugin`.** The built-in markers
+   them. Consequence for maintainers: `Context` is a `ReflectMap` containing a `HashMap`, so
+   nothing about it is FFI-shaped and no attribute can make it so.
+2. **One server per process at a time, but servers are restartable.** The channel pair lives in
+   a `Mutex<Option<Channels>>` (`cranium_api::channels`), published by `ApiChannelsPlugin` and
+   released by `autorun` once `app.run()` returns. Building a second app while the first is still
+   registered panics on purpose; building one after a shutdown is supported, and is why the channel
+   state is resettable rather than a `OnceLock`. A host driving `_tick_world` itself never reaches
+   `autorun`, so it never releases the channels - that path is one server per process.
+3. **`CraniumPlugin` does NOT add `BasicReflectTypemarkersPlugin`.** The built-in markers
    (`Cranium*Marker` for ints/floats/bool/`()`/`String`/`Cow<str>`/`Entity`) plus
    `CraniumKvMapMarker<K,V>` opt-ins must be registered by the app itself, or `ReflectMap`
    persistence will fail to rehydrate. `e2e.rs` shows the pattern.
-3. **`EntityMarker` is registered by default, and is a persistence footgun.** `ReflectMap`s
+4. **`EntityMarker` is registered by default, and is a persistence footgun.** `ReflectMap`s
    can be serialized and deserialized, but an `Entity` handle stored in one will not mean the
    same thing after a reload (if it resolves at all). Prefer your own application-level ID
    type for any slot you intend to save.
-4. **Dispatch backends are mutually exclusive.** `CraniumPluginBuilder::build()` returns
+5. **Dispatch backends are mutually exclusive.** `CraniumPluginBuilder::build()` returns
    `Err(MutuallyExclusiveConfigOptions)` if >1 is enabled, and only *warns* if 0 are enabled
    (fine if you have custom dispatch, otherwise Cranium burns CPU and never calls you).
-5. **Channel statics are `OnceLock` and `.set()` panics** if a second `ApiChannelsPlugin` is
-   added ("…already initialized (somehow)!"), and `OUT_CHANNEL` also sends `CraniumStarted`
-   eagerly. One AI Server per process.
 6. **`NoDecisionMessage.comment` must be a NUL-terminated `&'static str`** (literally ends in
    `\0`); it's handed to FFI. Same for error strings queued toward `ApiOutMsg`. Missing NULs
    are a panic/soundness hazard, not a cosmetic bug.
@@ -322,11 +329,16 @@ Verified observations — treat as the "don't step here" list:
    `&mut`). That's why requests are drained into `AiDecisionRequestsBuffer` in a separate
    system. And the whole engine is gated on
    `run_if(resource_changed::<LastAiDecisionRequested>)` — touch that resource or nothing runs.
-8. **Query reinit is mandatory after archetype creation.** Systems are stored as
-   `Arc<RwLock<dyn …>>` and re-`initialize()`d when `world.archetypes().generation()` changes.
-   `reinit.rs` contains a consolidated `reinit_registries()` that appears **unused**; the live
-   logic is duplicated in `context_fetchers.rs` and `considerations.rs`. If you touch this,
-   consolidate rather than triplicate.
+8. **Query reinit is mandatory, and a refresh must leave the registries fresh.** Systems are
+   stored as `Arc<RwLock<dyn …>>` and are unusable until `initialize()`d - running one that never
+   was panics with "System's state was not found". Both registries (`context_fetchers.rs`,
+   `considerations.rs`) delegate to `reinit::initialize_registered_systems()`, which stamps the
+   archetype generation *before* the refresh (a refresh that panics halfway must not be re-entered
+   on the next tick) and *again after* it. The second stamp is not decoration: initializing a System
+   registers the components its queries name, which can create archetypes, so stamping only
+   beforehand leaves the World looking stale the instant the refresh ends - and every app then pays
+   a second full pass on its first fixed tick. `crates/core/tests/registry_reinit.rs` pins both
+   halves.
 9. **Root feature flags don't forward to sub-crates.** `cranium`'s `bevy_plugin` feature
    enables `cranium-bevy-plugin` but not its `logging`/`std`/`nostd_support`; and
    `cranium-bevy-plugin` depends on `cranium-core` with **default features on**, so the
@@ -386,11 +398,10 @@ Verified observations — treat as the "don't step here" list:
 
 From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branch state:
 
-- **Host-side control surface.** `RegisterHostActionId` has no inverse (no unregister, no
-  re-query, no enumeration, though `HostActionIdMap` already has `remove()`/`get_action_key()`);
-  decisions export one target at a time while spawn/despawn have `_batch` variants;
-  `request_spawn`/`register_host_action_id` return `true` even when `IN_CHANNEL` is unset, so
-  the return value is not a liveness signal.
+- **C headers for the DLL surface.** `exports/` is empty and CI generates nothing, so a C host
+  currently hand-declares the entry points (`examples/ai_server/ai_server.rs` shows the shape).
+  cbindgen fits the plain `#[unsafe(no_mangle)] extern "C"` style better than safer-ffi's generator,
+  and a regenerate-and-diff CI step would keep the header honest.
 - **GOAP planners as a sidecar to IAUS.** This is the stated reason the library is framed as
   general "advanced AI" rather than "a utility-AI library". Not started; expect *new* modules
   wired into the existing registries/schedule, not a rewrite of `decision_loop.rs`.
