@@ -14,11 +14,20 @@ use serde::{Serialize, Deserialize};
 
 /// This is the purely technical bridge between a SerDe-friendly storage format
 /// and the more efficient runtime representation (using fat pointers etc.)
+/// 
+/// This *is* the storage shape, so it derives plain `Serialize`/`Deserialize`. The
+/// `serde(from/into)` conversion belongs on [`ActionSet`], which is what the loaders hand out;
+/// repeating it here would make these derives call themselves, and a self-referential
+/// `Deserialize` is an infinite recursion rather than a compile error.
+/// 
+/// The wire name is `ActionSet`, not `ActionSetRaw`: this type is an implementation detail of the
+/// conversion, and RON checks struct names against what the deserializer was asked for - so an
+/// ActionSet written to a RON file has to read back as one.
 #[derive(Debug, Clone, Reflect)]
 #[cfg_attr(
     any(feature = "actionset_loader"), 
-    derive(Serialize, Deserialize, Asset), 
-    serde(from = "ActionSetRaw", into = "ActionSetRaw")
+    derive(Serialize, Deserialize), 
+    serde(rename = "ActionSet")
 )]
 pub struct ActionSetRaw {
     name: String,

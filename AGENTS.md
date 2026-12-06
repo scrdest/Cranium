@@ -387,7 +387,17 @@ Verified observations — treat as the "don't step here" list:
     lifetime rule for everything Cranium hands out - release the handle - and payloads are independent
     of each other, including across messages that share a `RequestKey`. `Display for ApiOutMsg` reads
     through the store and renders `<released>` for a dead payload.
-20. **`BlobStore` is a process-wide singleton.** Tests that mutate it must hold
+20. **`serde(from/into)` belongs on the runtime type only.** `ActionSet` derives
+    `Serialize`/`Deserialize` by converting to and from `ActionSetRaw`; the mirror itself derives
+    plain `Serialize`/`Deserialize`. Putting the `serde(from = "ActionSetRaw", into = "ActionSetRaw")`
+    attribute on `ActionSetRaw` as well - which the two identical `cfg_attr` blocks invite - makes each
+    derive call itself, and a self-referential `Deserialize` is an infinite recursion rather than a
+    compile error. It surfaces as `STATUS_STACK_OVERFLOW` on whatever thread ran the loader, which
+    points at the loader rather than at the conversion.
+21. **`ActionSetRaw` is `serde(rename = "ActionSet")`.** RON checks the struct name it reads against
+    the one the deserializer asked for, so without the rename every `.ron` ActionSet would have to be
+    written as `ActionSetRaw(...)` - the internal bridge type leaking into the file format.
+22. **`BlobStore` is a process-wide singleton.** Tests that mutate it must hold
     `cranium_ffi::blob::test_store_guard()` (shared crate-wide, `#[cfg(test)]`) or they clear each
     other's fixtures under the parallel runner. `Entry::len` is *not* always `bytes.len()` (text keeps
     a NUL past the payload) - slice with `len` or the terminator leaks into the host's data.
@@ -406,8 +416,8 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   general "advanced AI" rather than "a utility-AI library". Not started; expect *new* modules
   wired into the existing registries/schedule, not a rewrite of `decision_loop.rs`.
 - Rename `Actions` → `ActionIntents` to separate the concept (journal, Oct 2026).
-- `ApiOutMsg::ActionChosen` still carries a `// TODO: review` on `host_action_id`.
-- Tests for Considerations/CFs against a real World; "check World queries work for everything".
+- Clippy in CI: fails on `not_unsafe_ptr_arg_deref` for the FFI exports (a design question that
+  belongs with the C headers) plus ~170 style lints, 52 of them the deliberate field-init style.
 - Parallelism and allocation trimming: replace `.clone()`/`.to_owned()` with registry lookups;
   consider `Smallvec` and `triomphe::Arc`.
 - OnceCell the non-const curves; a Godot integration crate; a "playable" demo.

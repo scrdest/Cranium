@@ -451,6 +451,64 @@ mod tests {
         .run();
     }
 
+    /* ========================================================================
+     * The serde bridge, on its own: no app, no asset server, no task pool.
+     * 
+     * These come first because the app-based tests below run a whole schedule to find out whether a
+     * file parses, and they report the result two seconds later as a timeout. A bridge that recurses
+     * into itself never gets that far - it took down a task-pool thread with a stack overflow, which
+     * points at the loader rather than at the conversion.
+     * ======================================================================*/
+
+    fn assert_simple_actionset(actionset: &ActionSet) {
+        assert_eq!(actionset.name, "test_actionset");
+        assert_eq!(actionset.actions.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_json() {
+        let bytes = include_bytes!("../test_assets/simpleagent.json");
+
+        let actionset = JsonActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        assert_simple_actionset(&actionset);
+    }
+
+    #[test]
+    fn test_parse_ron() {
+        let bytes = include_bytes!("../test_assets/simpleagent.ron");
+
+        let actionset = RonActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        assert_simple_actionset(&actionset);
+    }
+
+    #[test]
+    fn test_parse_yaml() {
+        let bytes = include_bytes!("../test_assets/simpleagent.yaml");
+
+        let actionset = YamlActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        assert_simple_actionset(&actionset);
+    }
+
+    /// Both directions of the bridge, in the one format where the struct name is part of the file.
+    /// 
+    /// Parsing alone would not notice `Serialize` recursing into itself, and RON is what makes the
+    /// wire name of the bridge type a load-bearing detail rather than a comment.
+    #[test]
+    fn an_actionset_round_trips_through_ron() {
+        let bytes = include_bytes!("../test_assets/simpleagent.ron");
+        let original = RonActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        let serialized = ron::to_string(&original).expect("an ActionSet should serialize");
+        let round_tripped = ron::from_str::<ActionSet>(&serialized)
+            .expect("a serialized ActionSet should read back");
+
+        assert_eq!(round_tripped.name, original.name);
+        assert_eq!(round_tripped.actions.len(), original.actions.len());
+    }
+
     #[test]
     fn test_load_json() {
         run_loader_test::<JsonActionSetLoader>("test_assets://simpleagent.json");
