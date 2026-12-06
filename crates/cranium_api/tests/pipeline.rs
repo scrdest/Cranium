@@ -86,7 +86,7 @@ fn fixed_score(_inputs: ConsiderationInputs) -> ConsiderationOutputs {
 fn do_nothing(_inputs: ActionHandlerInputs, _commands: Commands) {}
 
 fn attach_smart_objects(
-    trigger: On<Add, TestAgent>,
+    trigger: On<Add<TestAgent>>,
     agents: Query<&TestAgent>,
     mut commands: Commands,
 ) {

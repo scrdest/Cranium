@@ -1,7 +1,7 @@
 [package]
 name = "cranium-ffi"
 description = "A crate providing FFI types for the Cranium AI library. Mainly intended as a companion to cranium-api."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MPL-2.0"
 keywords = ["ai", "gamedev", "utility-ai", "bevy"]
@@ -12,9 +12,9 @@ repository = "https://github.com/scrdest/Cranium"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
-bevy_ecs = { version = ">=0.19.0, <0.20.0", default-features = false}
-cranium-core = {version = ">=0.1, <=0.3", path = "../core"}
-cranium-bevy-plugin = {version = ">=0.1, <=0.3", path = "../bevy_plugin", optional = false}
+bevy_ecs = { version = "0.20.1", default-features = false}
+cranium-core = {version = "0.4.0", path = "../core"}
+cranium-bevy-plugin = {version = "0.4.0", path = "../bevy_plugin", optional = false}
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = {version = ">=1.0, <2.0",optional = false}
 # Context payload backends. Versions deliberately mirror cranium-actionset-loader so the two 

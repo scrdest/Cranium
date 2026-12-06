@@ -184,7 +184,7 @@ fn setup_action_tracker_config(
 /// This is the seam where "what the host told us" becomes "what Cranium knows" - and it is
 /// deliberately server-side, because the mapping (host intent -> ActionSets) is application policy.
 fn attach_smart_objects(
-    trigger: On<Add, DemoAgent>,
+    trigger: On<Add<DemoAgent>>,
     agents: Query<&DemoAgent>,
     mut commands: Commands,
 ) {

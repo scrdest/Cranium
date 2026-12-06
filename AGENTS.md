@@ -4,8 +4,9 @@
 > nobody has to re-derive the architecture from scratch. It is descriptive, not a
 > spec: when this file and the source disagree, **the source wins** — then fix this file.
 
-Verified against commit `4bc0652` (branch `feature/pluginize-actiontrackers`), v0.3.0,
-July 2025→Nov 2026 vintage. Bevy `>=0.19,<0.20`, edition 2024.
+Verified against the working tree on top of commit `8e50ce3` (branch
+`feature/pluginize-actiontrackers`), v0.4.0, July 2025→Nov 2026 vintage. Bevy `0.20`,
+edition 2024.
 
 ---
 
@@ -401,6 +402,12 @@ Verified observations — treat as the "don't step here" list:
     `cranium_ffi::blob::test_store_guard()` (shared crate-wide, `#[cfg(test)]`) or they clear each
     other's fixtures under the parallel runner. `Entry::len` is *not* always `bytes.len()` (text keeps
     a NUL past the payload) - slice with `len` or the terminator leaks into the host's data.
+23. **A Bevy requirement is a single minor, never a range.** `bevy = ">=0.19, <0.21"` does not
+    mean "works with both": `0.19` and `0.20` are semver-incompatible, so the range describes two
+    worlds Cargo cannot unify, and a downstream pin can push it into linking both at once (two
+    `bevy_ecs`, two `Entity` types, plugins registered twice). Compatibility is expressed by
+    Cranium's own version number - §11 has the release-line table, the bump checklist and the
+    observed `0.19` → `0.20` deltas.
 
 ---
 
@@ -408,6 +415,9 @@ Verified observations — treat as the "don't step here" list:
 
 From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branch state:
 
+- **Bevy version-matrix management** (long term, no decision yet). A Bevy bump currently means
+  editing seven manifests and forking a maintenance branch. §11 lists the options that would
+  collapse that to a single manifest, and the one that looks attractive but is not viable.
 - **C headers for the DLL surface.** `exports/` is empty and CI generates nothing, so a C host
   currently hand-declares the entry points (`examples/ai_server/ai_server.rs` shows the shape).
   cbindgen fits the plain `#[unsafe(no_mangle)] extern "C"` style better than safer-ffi's generator,
@@ -438,3 +448,82 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
 | Touch the DLL surface | `cranium_api/src/api.rs` (exports) + `cranium_ffi/src/types.rs` (wire types) |
 | Understand host↔AI entity identity | `cranium_ffi/src/host_id.rs` (`HostMapped`) + `cranium_api/src/channels.rs` (registries) |
 | See a working example of everything | `examples/e2e/e2e.rs` |
+| Bump the Bevy version | §11 - bevy req in 7 manifests, then `crates/core/src/curves.rs` and `On<...>` triggers |
+
+---
+
+## 11. Bevy compatibility & release lines
+
+**One Bevy minor per Cranium minor, and the Bevy requirement in every manifest is a single minor
+(`bevy = "0.20.1"`) - never a range.**
+
+| Bevy | Cranium | Where it lives |
+|------|---------|----------------|
+| 0.20 | 0.4.x   | this line (current) |
+| 0.19 | 0.3.x   | `bevy-0.19` maintenance branch, forked from `8e50ce3` |
+
+Older rows (0.18 <-> 0.2, 0.17 <-> 0.1/0.2) are in `README.md`'s compatibility table, which is the
+user-facing statement of the same policy.
+
+### Why a range is the trap
+
+`bevy = ">=0.19, <0.21"` reads like "supports both", but every `0.x` minor is a semver break, so
+that requirement describes two worlds Cargo cannot unify. Cargo guarantees at most one version per
+*compatible range*, not one version per crate name: when something else in the graph pins `0.19`,
+the resolver is free to satisfy Cranium with `0.20` and the app with `0.19`. Both get linked. Then
+`Entity`, `EntityRef`, marker bundles and the `Reflect` registry of the two copies are distinct
+types, so the boundary error reads as "expected `Entity`, found `Entity`", observers and plugins
+register twice, and the schedules run twice.
+
+Reproduction, if it ever needs re-checking: a crate depending on `bevy = "=0.20.0"` and
+`bevy_ecs = "=0.19.0"` yields `cargo tree -d` entries for `bevy_ecs`, `bevy_ptr`, `bevy_tasks`,
+`bevy_utils`, `bevy_platform`, `bevy_ecs_macros` and `bevy_macro_utils`, each present in both
+minors. `cargo tree -d` on this workspace resolves a single `0.20.x` of each.
+
+This library re-exports Bevy (`crates/core/src/lib.rs`: `pub use bevy;`, so `cranium::bevy::...`)
+and its public API is *made of* Bevy types. A crate in that position can only be compatible with
+one Bevy version at a time - a property of Rust type identity, not a policy choice - so the
+compatibility axis has to live in Cranium's version number.
+
+### Cutting a new Bevy line
+
+1. Fork the outgoing line before touching anything: `git branch bevy-0.19 8e50ce3`. The branch
+   keeps the old Bevy requirement; patch releases (`v0.3.x`) are tagged from it, never from the
+   new line.
+2. On the new line, change the Bevy requirement in all seven manifests. Two shapes exist:
+   `crates/core` takes the `bevy` umbrella crate (it needs features such as `bevy_animation`);
+   everything else takes `bevy_ecs`/`bevy_reflect` directly.
+3. `cargo check --workspace --all-targets`, then port what breaks. Expect the breakage to sit
+   almost entirely in `crates/core/src/curves.rs` plus `On<...>` observer triggers in tests and
+   examples.
+4. Bump all seven package versions and every inter-crate requirement, then run both CI lanes:
+   `cargo test --workspace` and `cargo test --workspace --all-features`.
+5. Add the row to `README.md`'s table.
+
+### Observed deltas, 0.19 -> 0.20
+
+- **Curves moved to their own crate.** `bevy_math` no longer carries them: `bevy::math::curve::*`
+  and `bevy::math::Curve` are `bevy::curve::*` and `bevy::curve::Curve` (the `bevy_curve` crate,
+  re-exported as `bevy::curve`, behind the `bevy/bevy_curve` feature). This was 30 of 30
+  `cranium-core` compile errors - one import line, one `pub use`, and the `impl` paths below it.
+- **`Add` became generic.** `bevy_ecs::lifecycle::Add` is `Add<B: Bundle>` rather than a plain
+  struct, so an observer trigger is `On<Add<T>>`, not `On<Add, T>`. Two sites here
+  (`crates/cranium_api/tests/pipeline.rs`, `examples/ai_server_with_actions`).
+
+Those two changes were the whole port; all 119 tests pass on `0.20`.
+
+### Long-term management (open questions)
+
+- **Centralize the version.** `[workspace.dependencies]` for `bevy`/`bevy_ecs`/`bevy_reflect` and
+  `[workspace.package] version` for the crate versions, with members using `bevy.workspace = true`.
+  A half-migrated workspace (core on one minor, `cranium-ffi` on another) then becomes structurally
+  impossible rather than merely discouraged, and a release edits one manifest instead of seven.
+  Caveat to check before adopting: `workspace = true` deps cannot be `optional` per member, which
+  matters for `cranium-bevy-plugin`/`cranium-api` being optional in the umbrella crate.
+- **Facade module.** `bevy::` is referenced ~190 times across 30 files, all in `crates/core/src`.
+  Re-exporting every Bevy item Cranium uses from one internal module would shrink a future bump to
+  that module and keep branch cherry-picks small. It is a refactor, not a fix for this release.
+- **Not viable: one artefact supporting both minors.** Rename-deps (`bevy_019`, `bevy_020`) plus
+  `cfg` would need `#[cfg]` on every public signature (the API *is* Bevy types), and Cargo features
+  are additive and cannot be negated downstream, so "both enabled" is a state that can only be
+  rejected with `compile_error!`.
