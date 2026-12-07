@@ -5,6 +5,8 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 */
 #![no_std]
 
+extern crate alloc;
+
 /// This is a re-export of Bevy to allow other crates to link to whatever the core is built around.
 /// This is not really meant to be public, but as of writing there was no nice visibility for this purpose. 
 pub use bevy;
@@ -15,6 +17,7 @@ pub mod actionset;
 pub mod action_runtime;
 pub mod action_state;
 pub mod considerations;
+pub mod context;
 pub mod context_fetchers;
 pub mod curves;
 // pub mod brain;
@@ -26,6 +29,9 @@ pub mod identifiers;
 pub mod lods;
 // pub mod memories;
 pub mod pawn;
+pub mod reinit;
+pub mod reflectmap;
+pub mod schedule;
 // pub mod senses;
 pub mod smart_object;
 mod thread_safe_wrapper;

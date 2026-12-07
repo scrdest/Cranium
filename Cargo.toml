@@ -1,7 +1,7 @@
 [package]
 name = "cranium"
 description = "A fast, modular, no_std-friendly, batteries-included library for Game AI written in Rust."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MPL-2.0"
 keywords = ["ai", "gamedev", "utility-ai", "bevy"]
@@ -20,20 +20,21 @@ members = [
 doctest = false
 
 [dependencies]
-bevy_ecs = { version = ">=0.19.0, <0.20.0", default-features = false}
-cranium-core = {version = ">=0.1, <=0.3", path = "crates/core"}
-cranium-bevy-plugin = {version = ">=0.1, <=0.3", path = "crates/bevy_plugin", optional = true}
-cranium-actionset-loader = {version = "0.3.0", path = "crates/actionset_loader", optional = true}
-cranium-test-plugin = {version = "0.3.0", path = "crates/test_plugin", optional = true}
-cranium-api = {version = "0.3.0", path = "crates/cranium_api", optional = true}
-cranium-ffi = {version = "0.3.0", path = "crates/cranium_ffi", optional = true}
+bevy_ecs = { version = "0.20.1", default-features = false}
+cranium-core = {version = "0.4.0", path = "crates/core"}
+cranium-bevy-plugin = {version = "0.4.0", path = "crates/bevy_plugin", optional = true}
+cranium-actionset-loader = {version = "0.4.0", path = "crates/actionset_loader", optional = true}
+cranium-test-plugin = {version = "0.4.0", path = "crates/test_plugin", optional = true}
+cranium-api = {version = "0.4.0", path = "crates/cranium_api", optional = true}
+cranium-ffi = {version = "0.4.0", path = "crates/cranium_ffi", optional = true}
 
 [dev-dependencies]
+bevy_reflect = { version = "0.20.1", default-features = false}
 cranium-core = {path = "crates/core", features = ["nostd_support"] }
 cranium-bevy-plugin = {path = "crates/bevy_plugin", optional = false}
 cranium-test-plugin = {path = "crates/test_plugin", optional = false}
-cranium-api = {version = "0.3.0", path = "crates/cranium_api", optional = false}
-cranium-ffi = {version = "0.3.0", path = "crates/cranium_ffi", optional = false}
+cranium-api = {version = "0.4.0", path = "crates/cranium_api", optional = false}
+cranium-ffi = {version = "0.4.0", path = "crates/cranium_ffi", optional = false}
 
 [features]
 default = ["logging", "std", "ai_server", "debug", "register_common_types"]
@@ -48,15 +49,30 @@ std = [
 ]
 
 # Provides a way to load ActionSets as Assets from the filesystem.
+# 
+# This also registers `ActionSetAssetPlugin` through the umbrella plugin (via
+# `cranium-bevy-plugin/include_actionset_loader`). That plugin installs the asset loader and the
+# observer that mirrors a loaded set into `ActionSetStore`, which is what makes it reachable by a
+# decision at all; without it the dependency brings types and nothing else.
+# 
+# The plugin registers a loader for one format, so JSON comes along as the default. Enabling a more
+# specific format (`ron_support`, `yaml_support`, ...) takes precedence - see `ActionsetBackend` in
+# `cranium-bevy-plugin`.
 actionset_loader = [
   "cranium-core/actionset_loader", 
   "cranium-actionset-loader",
+  "cranium-bevy-plugin?/include_actionset_loader",
+  "json_support",
 ]
 
 # Everything needed for an 'AI Server' setup of Cranium (i.e. using Cranium as a separate ECS world)
+# 
+# This also turns on `cranium-bevy-plugin/ai_server`, which adds `RemotePlugin` (in-process BRP) to
+# the app.
 ai_server = [
   "cranium-api",
-  "cranium-ffi"
+  "cranium-ffi",
+  "cranium-bevy-plugin?/ai_server"
 ]
 
 # Provides a plugin that sets up most of the basic integration for a 'Bevy-native' setup.
@@ -85,32 +101,51 @@ nostd_support = [
     "cranium-actionset-loader?/nostd_support",
 ]
 
+# Feed formats are selected here and threaded to every crate that owns one of the codecs:
+# 
+#   cranium-actionset-loader  - ActionSet asset loading (all seven formats)
+#   cranium-ffi               - Context payloads over the FFI boundary (json / cbor / msgpack only;
+#                               those are the three the wire protocol negotiates)
+#   cranium-bevy-plugin       - picks which of them `include_actionset_loader` registers
 json_support = [
-    "cranium-actionset-loader?/json_support"
+  "cranium-actionset-loader?/json_support",
+  "cranium-api?/json_support",
+  "cranium-ffi?/json_support",
+  "cranium-bevy-plugin?/json_support"
 ]
 
 yaml_support = [
-    "cranium-actionset-loader?/yaml_support"
+  "cranium-actionset-loader?/yaml_support",
+  "cranium-bevy-plugin?/yaml_support"
 ]
 
 toml_support = [
-    "cranium-actionset-loader?/toml_support"
+  "cranium-actionset-loader?/toml_support",
+  "cranium-bevy-plugin?/toml_support"
 ]
 
 cbor_support = [
-    "cranium-actionset-loader?/cbor_support"
+  "cranium-actionset-loader?/cbor_support",
+  "cranium-api?/cbor_support",
+  "cranium-ffi?/cbor_support",
+  "cranium-bevy-plugin?/cbor_support"
 ]
 
 msgpack_support = [
-    "cranium-actionset-loader?/msgpack_support"
+  "cranium-actionset-loader?/msgpack_support",
+  "cranium-api?/msgpack_support",
+  "cranium-ffi?/msgpack_support",
+  "cranium-bevy-plugin?/msgpack_support"
 ]
 
 ron_support = [
-    "cranium-actionset-loader?/ron_support"
+  "cranium-actionset-loader?/ron_support",
+  "cranium-bevy-plugin?/ron_support"
 ]
 
 postcard_support = [
-    "cranium-actionset-loader?/postcard_support"
+  "cranium-actionset-loader?/postcard_support",
+  "cranium-bevy-plugin?/postcard_support"
 ]
 
 register_common_types = [
@@ -148,3 +183,9 @@ path = "examples/e2e/e2e.rs"
 [[example]]
 name = "ai_server"
 path = "examples/ai_server/ai_server.rs"
+
+# Registers its own ActionSet/ContextFetcher/Consideration/ActionHandler in Rust, so it links
+# Cranium in-process rather than loading the DLL. Needs no feature beyond the defaults.
+[[example]]
+name = "ai_server_with_actions"
+path = "examples/ai_server_with_actions/ai_server_with_actions.rs"

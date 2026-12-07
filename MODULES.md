@@ -9,13 +9,15 @@ The top-level workspace crate that serves as the primary public entry point for 
 The heart of the library. Contains all fundamental AI engine code:
 
 - **Actions & ActionTemplates** — Defining candidate behaviors (abstract templates paired with runtime contexts), and `ActionHandler` registration/dispatch for executing chosen actions.
-- **Considerations** — Registerable Bevy Systems that score ActionTemplate+Context pairs by evaluating world state and returning a normalized float, modulated by Utility Curves.
+- **Contexts & ReflectMaps** — A `Context` (the 'target' of an Action) is a `ReflectMap`: named, typed slots, filled by a ContextFetcher and read by Considerations. `ReflectMapTypeMarker`s declare what may go into a slot (the `optins` module ships markers for Entities, numbers, strings, nested maps); `BasicReflectTypemarkersPlugin` registers the standard set. This is the payload that crosses the FFI boundary.
+- **Considerations** — Registerable Bevy Systems that score ActionTemplate+Context pairs by evaluating world state and returning a raw float in a designer-declared range, afterwards mapped through Utility Curves.
 - **ContextFetchers** — Registerable Bevy Systems that find candidate contexts (targets/inputs) for ActionTemplates.
 - **Curves** — A curated library of Utility Curves (constant, binary, linear, logistic, etc.) plus combinators (`SoftLeak`, `HardLeak`, `UtilityCurveSampler`) and a registry for custom curves.
-- **Decision Loop** — The core engine logic that orchestrates the full Utility AI pipeline: gathering available ActionTemplates from SmartObjects, requesting contexts via ContextFetchers, scoring via Considerations, applying curve adjustments and consideration compensation, selecting the highest-scoring action, and dispatching it to the appropriate `ActionHandler`.
+- **Decision Loop** — The core engine logic that orchestrates the full Utility AI pipeline: gathering available ActionTemplates from SmartObjects, requesting contexts via ContextFetchers, scoring via Considerations, applying curve adjustments and consideration compensation, selecting the highest-scoring action, and dispatching it to the appropriate `ActionHandler`. A per-tick `DecisionEngineConfig` budget caps how many requests are processed per tick; anything over budget waits in a bounded ring instead of being dropped outright.
 - **SmartObjects** — The Sims-inspired pattern where world objects expose `ActionSets` to AIs, stored in a central `ActionSetStore` resource keyed by name.
 - **LODs (Levels of Detail)** — A performance optimization system allowing AI processing frequency/depth to be reduced for distant or low-priority entities.
-- **Events** — The event types (`AiDecisionRequested`, `AiDecisionInitiated`, `AiActionPicked`, `AiActionDispatchToUserCode`, etc.) that drive the event-reactive decision pipeline.
+- **Events** — The event types (`AiDecisionRequested`, `AiActionPicked`, `AiActionDispatchToUserCode`, etc.) that drive the event-reactive decision pipeline, plus the request queue (`AiDecisionRequestsBuffer`) that deduplicates requests per tick and carries a backlog between ticks.
+- **Action Lifecycle** — `ActionState` (`Queued`/`Ready`/`Running`/`Paused`/`Succeeded`/`Failed`/`Cancelled`) and `ActionTrackers`: separate Entities linked to their AI by an `ActionTrackerOfAi` relationship, so one AI can run several Actions at once. Optionally tick-driven or timer-driven; configured through `UserDefaultActionTrackerSpawnConfig`.
 - **Types & Identifiers** — Shared type aliases (`CraniumRwLock`, `CraniumList`, `CraniumKvMap`, `ThreadSafeRef`, etc.) and newtype identifiers for context fetchers, considerations, and curves.
 - **Pawn** — A component linking an `AIController` entity to the actual game entity it drives.
 - **Entity Identifier** — A unified identifier type for entities.
@@ -38,6 +40,8 @@ A first-party Bevy `Plugin` (`CraniumTestPlugin`) designed to standardize testin
 ### `cranium-ffi`
 
 A crate providing FFI (Foreign Function Interface) types for Cranium, primarily as a companion to `cranium-api`. It compiles as both a `lib` and `cdylib`, enabling non-Rust applications (or Rust applications that want to keep the AI in a separate dynamic library) to interact with Cranium's type system. It depends on `cranium-core` and `cranium-bevy-plugin`, and includes `serde`/`serde_json` for serialization support.
+
+It also owns the wire-side primitives: the message enums (`ApiInMsg`/`ApiOutMsg`), `ContextFormat` (JSON by default, CBOR and MessagePack behind the `cbor_support`/`msgpack_support` features, negotiated per connection and reported as a supported-formats bitmask), and the generational `BlobStore` that holds serialized payloads until the host releases them.
 
 ### `cranium-api`
 

@@ -11,7 +11,9 @@ use bevy::platform::prelude::{String, ToOwned};
 use bevy::prelude::*;
 use bevy::platform::sync::Arc;
 
-use crate::types::{self, ActionContextRef, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
+use crate::reinit::world_structure_changed;
+use crate::schedule;
+use crate::types::{self, ActionContextRef, ActionScore, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
 use crate::identifiers::{ConsiderationIdentifier, CurveIdentifier};
 
 #[cfg(any(feature = "actionset_loader"))]
@@ -74,7 +76,7 @@ pub type ConsiderationInputs = bevy::prelude::In<(
 )>;
 
 /// Convenience type-alias for the output type a Consideration must return.
-pub type ConsiderationOutputs = Option<f32>;
+pub type ConsiderationOutputs = Option<ActionScore>;
 
 
 /// A specialization of Bevy's `System` trait (or more precisely, `ReadOnlySystem`) 
@@ -136,7 +138,7 @@ pub struct ConsiderationKeyToSystemMap {
     pub mapping: CraniumKvMap<
         ConsiderationIdentifier, 
         Arc<CraniumRwLock<dyn ConsiderationSystem>>
-    >
+    >,
 }
 
 
@@ -224,71 +226,17 @@ impl AcceptsConsiderationRegistrations for World {
     }
 }
 
-#[derive(Resource, Debug)]
-pub struct ShouldReinitConsiderationQueries(bool);
-
-impl ShouldReinitConsiderationQueries {
-    pub fn get(&self) -> bool {
-        self.0
-    }
-
-    pub fn set(&mut self, val: bool) {
-        self.0 = val;
-    }
-}
-
-impl Default for ShouldReinitConsiderationQueries {
-    fn default() -> Self {
-        Self(true)
-    }
-}
-
 pub fn reinit_consideration_queries(world: &mut World) {
-    let world_cell = world.as_unsafe_world_cell();
+    // Clone handles out so no borrow of world-held resources is live during init.
+    let cons: Vec<_> = world
+        .resource::<crate::considerations::ConsiderationKeyToSystemMap>()
+        .mapping
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+    ;
 
-    // SAFETY: This is an Exclusive System, so we are the only one with World access.
-    //         We only really need this to bypass a silly borrow-check on the reference.
-    let should_reinit_res = unsafe {
-        world_cell.get_resource::<ShouldReinitConsiderationQueries>()
-    };
-
-    let should_reinit = match should_reinit_res {
-        None => true, 
-        Some(reinit_mark) => reinit_mark.get()
-    };
-
-    if !should_reinit { 
-        return 
-    };
-
-    // SAFETY: This is an Exclusive System, so we are the only one with World access, 
-    //         and we are the only ones with a lock on the initialized System.
-    //         We only really need this to bypass a silly borrow-check on the reference.
-    let registry = unsafe { 
-        world_cell.get_resource_mut::<ConsiderationKeyToSystemMap>() 
-    };
-
-    let mut registry = match registry {
-        None => return,
-        Some(r) => r,
-    };
-
-    registry.mapping.iter_mut().for_each(|(_key, system_lock)| {
-        let write_state = system_lock.write();
-        {
-            match write_state {
-                Ok(mut system) => {
-                    // SAFETY: This is an Exclusive System, so we are the only one with World access, 
-                    //         and we are the only ones with a lock on the initialized System.
-                    //         We only really need this to bypass a silly borrow-check on &muts.
-                    #[cfg(feature = "logging")]
-                    bevy::log::debug!("reinit_consideration_queries: Reinitializing System {:?}", _key);
-                    system.initialize(unsafe { world_cell.world_mut() });
-                },
-                Err(e) => panic!("{:?}", e)
-            }
-        }
-    });
+    crate::reinit::initialize_registered_systems(world, "Consideration", cons);
 }
 
 pub struct ConsiderationPlugin;
@@ -296,12 +244,14 @@ pub struct ConsiderationPlugin;
 impl Plugin for ConsiderationPlugin {
     fn build(&self, app: &mut App) {
         app
-            // Technically unnecessary, but will give users saner error messages if we pre-initialize:
-            .init_resource::<ShouldReinitConsiderationQueries>()
             .init_resource::<ConsiderationKeyToSystemMap>()
-            .add_systems(Startup, reinit_consideration_queries)
-            .add_systems(FixedFirst, reinit_consideration_queries)
-            .add_observer(crate::decision_loop::disable_consideration_reinit)
+            .add_systems(Startup, reinit_consideration_queries.in_set(schedule::CraniumSet::AiInit))
+            .add_systems(
+                FixedUpdate, 
+                reinit_consideration_queries
+                    .in_set(schedule::CraniumSet::Preflights)
+                    .run_if(world_structure_changed)
+            )
         ;
     }
 }

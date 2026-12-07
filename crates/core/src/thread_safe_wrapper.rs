@@ -28,9 +28,9 @@ type ThreadSafeRefValue<T> = Arc<T>;
 /// Note that this type does NOT provide weakrefs (e.g. [`alloc::sync::Weak`])! 
 /// 
 /// Any abstracted weakrefs used by the library will be provided separately, if at all.
-#[derive(Debug, Hash, Default, bevy::reflect::Reflect)]
+#[derive(Debug, Default, bevy::reflect::Reflect)]
 pub struct ThreadSafeRef<T: ?Sized> {
-    wrapped: ThreadSafeRefValue<T>
+    pub(crate) wrapped: ThreadSafeRefValue<T>
 }
 
 impl<T> ThreadSafeRef<T> {
@@ -74,6 +74,15 @@ impl<T: ?Sized> core::ops::Deref for ThreadSafeRef<T> {
 impl<T: ?Sized> AsRef<Arc<T>> for ThreadSafeRef<T> {
     fn as_ref(&self) -> &Arc<T> {
         &self.wrapped
+    }
+}
+
+// Hand-written to match the hand-written `PartialEq`: both delegate to the wrapped value, so
+// equality and hashing agree. Deriving one and hand-writing the other leaves that agreement
+// unverified, which is why clippy refuses it.
+impl<T: core::hash::Hash + ?Sized> core::hash::Hash for ThreadSafeRef<T> {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.wrapped.hash(state);
     }
 }
 

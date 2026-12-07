@@ -9,18 +9,98 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use core::borrow::Borrow;
 
 use bevy::prelude::*;
+use bevy::tasks::ParallelSlice;
 
 use crate::actions;
 use crate::ai::{AIController};
-use crate::context_fetchers::{ContextFetcherKeyToSystemMap, ShouldReinitCfQueries};
-use crate::considerations::{ConsiderationKeyToSystemMap, ShouldReinitConsiderationQueries};
+use crate::context_fetchers::{ContextFetcherKeyToSystemMap};
+use crate::considerations::{ConsiderationKeyToSystemMap};
 use crate::curves::{SupportedUtilityCurve, UtilityCurve, UtilityCurveRegistry, resolve_curve_from_name};
 use crate::errors::NoCurveMatchStrategyConfig;
-use crate::events::{AiActionPicked, AiDecisionInitiated, AiDecisionRequested, NoDecisionMessage, SomeAiDecisionProcessed};
+use crate::events::{AiActionPickedEvent, AiActionPickedMessage, AiActionPickedPayload, AiDecisionRequestedMessage, AiDecisionRequestsBuffer, NoDecisionMessage};
 use crate::lods::{AILevelOfDetail};
 use crate::pawn::Pawn;
 use crate::smart_object::ActionSetStore;
-use crate::types::{self, ActionContextRef, ActionScore, ActionTemplateRef, ThreadSafeRef};
+use crate::types::{self, ActionContextRef, ActionScore, ActionTemplateRef};
+
+
+/// Runtime configuration for how the Decision Engine behaves.
+#[derive(Resource, Debug, Clone)]
+pub struct DecisionEngineConfig {
+    write_picked_message: bool,
+    emit_picked_event: bool,
+
+    /// Maximum number of decision requests to score per tick.
+    /// 
+    /// `None` (the default) means no cap: every request pending on a tick is processed on that
+    /// tick. Setting a budget spreads a spike across several ticks instead of blowing the frame, at
+    /// the cost of latency - and of eventually overflowing the deferred queue, which is sized by
+    /// [`set_deferred_capacity`](Self::set_deferred_capacity).
+    max_decisions_per_tick: Option<usize>,
+
+    /// How many unprocessed requests the deferred (carry-over) queue may hold.
+    /// 
+    /// Only meaningful alongside a decision budget: with no budget nothing is ever deferred.
+    /// It is always at least one tick's budget, since a queue that cannot hold one tick's leftovers
+    /// could not hold anything at all. Once full, the *oldest* requests are the ones evicted, so a
+    /// generous value lets a spiky workload catch up instead of shedding work.
+    max_deferred_requests: usize,
+}
+
+/// The deferred queue defaults to holding 4096 requests.
+pub const DEFAULT_MAX_DEFERRED_REQUESTS: usize = 4096;
+
+impl Default for DecisionEngineConfig {
+    fn default() -> Self {
+        Self {
+            write_picked_message: true,
+            emit_picked_event: true,
+            max_decisions_per_tick: None,
+            max_deferred_requests: DEFAULT_MAX_DEFERRED_REQUESTS,
+        }
+    }
+}
+
+impl DecisionEngineConfig {
+    /// How many decision requests one tick may process, if capped.
+    /// 
+    /// A budget of zero would mean no progress ever, so it is clamped to one.
+    pub fn decision_budget(&self) -> Option<usize> {
+        self.max_decisions_per_tick.map(|budget| budget.max(1))
+    }
+
+    /// Caps how many decision requests are processed per tick.
+    /// 
+    /// Requests over budget wait in the deferred queue (served oldest-first, and only with budget
+    /// left over after the current tick's arrivals). Lower it below the backlog and the queue will
+    /// eventually start evicting the oldest requests - that is the intended backpressure.
+    pub fn set_decision_budget(&mut self, budget: usize) -> &mut Self {
+        self.max_decisions_per_tick = Some(budget.max(1));
+        self
+    }
+
+    /// Removes the per-tick decision budget; every pending request is processed on its own tick.
+    pub fn set_decision_budget_unlimited(&mut self) -> &mut Self {
+        self.max_decisions_per_tick = None;
+        self
+    }
+
+    /// How many unprocessed requests the deferred queue may hold.
+    /// 
+    /// This never reports less than [`decision_budget`](Self::decision_budget), even if a smaller
+    /// value was set: a queue smaller than one tick's budget could not hold a tick's leftovers.
+    pub fn effective_deferred_capacity(&self) -> usize {
+        let budget = self.decision_budget().unwrap_or(0);
+
+        self.max_deferred_requests.max(budget).max(1)
+    }
+
+    /// Sets the deferred queue size, i.e. how much backlog may survive between ticks.
+    pub fn set_deferred_capacity(&mut self, capacity: usize) -> &mut Self {
+        self.max_deferred_requests = capacity;
+        self
+    }
+}
 
 /// Correction formula as per the GDC 2015 "Building a Better Centaur AI" 
 /// presentation by Dave Mark and Mike Lewis.
@@ -63,7 +143,7 @@ fn consideration_adjustment(
     }
     
     // Division by zero workaround.
-    if num_considerations <= 0 {
+    if num_considerations == 0 {
         return score
     }
 
@@ -85,52 +165,6 @@ fn consideration_adjustment(
 }
 
 
-/// A helper Observer that handles the setup for a Decision.
-pub fn prepare_ai(
-    event: On<AiDecisionRequested>,
-    should_reinit_cf_queries: Option<ResMut<ShouldReinitCfQueries>>,
-    should_reinit_cons_queries: Option<ResMut<ShouldReinitConsiderationQueries>>,
-    mut commands: Commands,
-) {
-    #[cfg(feature = "logging")]
-    bevy::log::debug!(
-        "AiDecisionRequested Event fired, preparing AI for Entity {} (Request: {:?})", 
-        event.entity,
-        event.request_key,
-    );
-
-    should_reinit_cf_queries.map(|mut res| {
-        res.set(true);
-    });
-
-    should_reinit_cons_queries.map(|mut res| {
-        res.set(true);
-    });
-    
-    commands.trigger(AiDecisionInitiated {
-        entity: event.entity,
-        request_key: event.request_key.clone(),
-        smart_objects: event.smart_objects.clone(),
-    });
-}
-
-pub fn disable_cf_reinit(
-    _event: On<crate::events::SomeAiDecisionProcessed>,
-    should_reinit_cf_queries: Option<ResMut<ShouldReinitCfQueries>>,
-) {
-    should_reinit_cf_queries.map(|mut res| {
-        res.set(false);
-    });
-}
-
-pub fn disable_consideration_reinit(
-    _event: On<crate::events::SomeAiDecisionProcessed>,
-    should_reinit_cons_queries: Option<ResMut<ShouldReinitConsiderationQueries>>,
-) {
-    should_reinit_cons_queries.map(|mut res| {
-        res.set(false);
-    });
-}
 
 
 /// Core AI decision loop. 
@@ -164,43 +198,125 @@ pub fn disable_consideration_reinit(
 /// We refer to them by String keys in SmartObject definitions and resolve them at runtime 
 /// using a couple of custom Resources provided by Cranium; see `app.register_consideration()`, 
 /// `app.register_context_fetcher()` and `app.register_utility_curve()` for API details.
+/// 
+/// Input comes from [`AiDecisionRequestsBuffer`] rather than straight from the message stream:
+/// the queue owns the per-tick budget and the carry-over backlog, and it has already collapsed
+/// duplicate requests by `(AI, Pawn)`. This system only ever scores the batch it is handed.
 pub fn decision_engine(
-    event: On<AiDecisionInitiated>,
-    world_ref: &World, 
+    world_ref: &World,
+    request_queue: Res<AiDecisionRequestsBuffer>,
     actionset_store: Res<ActionSetStore>,
     context_fetcher_system_map: Res<ContextFetcherKeyToSystemMap>,
     consideration_system_map: Res<ConsiderationKeyToSystemMap>,
-    entity_checker: Query<Entity, With<AIController>>, 
-    lod_query: Query<Option<&AILevelOfDetail>>, 
+    decision_engine_config: Res<DecisionEngineConfig>,
+    entity_checker: Query<Entity, With<AIController>>,
+    lod_query: Query<Option<&AILevelOfDetail>>,
     pawn_query: Query<Option<&Pawn>>,
     utility_curve_registry: Option<Res<UtilityCurveRegistry>>,
     no_match_strategy_config: Option<Res<NoCurveMatchStrategyConfig>>,
-    mut commands: Commands,
+    parallel_commands: ParallelCommands,
+) {
+    let maybe_thread_pool = bevy::tasks::ComputeTaskPool::try_get();
+
+    match maybe_thread_pool {
+        Some(thread_pool) => {
+            #[cfg(feature = "logging")]
+            bevy::log::debug!("decision_engine: ComputeTaskPool available, parallelizing...");
+
+            let request_pool: Vec<&AiDecisionRequestedMessage> = request_queue.batch.iter().collect();
+            
+            request_pool.par_splat_map(
+                thread_pool, 
+                None, 
+                |_idx, rq_chunk| {
+                    for request in rq_chunk.iter() {
+                        parallel_commands.command_scope(|mut commands| {
+                            run_decision_for_request(
+                                request,
+                                world_ref,
+                                &actionset_store,
+                                &context_fetcher_system_map,
+                                &consideration_system_map,
+                                &decision_engine_config,
+                                &entity_checker,
+                                &lod_query,
+                                &pawn_query,
+                                &utility_curve_registry,
+                                &no_match_strategy_config,
+                                &mut commands,
+                            );
+                        })
+                    }
+                
+            });
+        }
+
+        None => {
+            #[cfg(feature = "logging")]
+            bevy::log::debug!("decision_engine: ComputeTaskPool unavailable, using sequential path...");
+            
+            parallel_commands.command_scope(|mut commands| {
+                for request in request_queue.batch.iter() {
+                    // Factored out the per-request logic to a separate function:
+                    run_decision_for_request(
+                        request,
+                        world_ref,
+                        &actionset_store,
+                        &context_fetcher_system_map,
+                        &consideration_system_map,
+                        &decision_engine_config,
+                        &entity_checker,
+                        &lod_query,
+                        &pawn_query,
+                        &utility_curve_registry,
+                        &no_match_strategy_config,
+                        &mut commands,
+                    );
+                }
+            })
+        }
+    }
+}
+
+/// This is the actual logic the Decision Engine runs for each request, factored out 
+/// to keep the thing from becoming too much of a behemoth. This is NOT a proper System, 
+/// this is a plain old function that is called by a System.
+fn run_decision_for_request(    
+    event: &AiDecisionRequestedMessage,
+    world_ref: &World, 
+    actionset_store: &Res<ActionSetStore>,
+    context_fetcher_system_map: &Res<ContextFetcherKeyToSystemMap>,
+    consideration_system_map: &Res<ConsiderationKeyToSystemMap>,
+    decision_engine_config: &Res<DecisionEngineConfig>,
+    entity_checker: &Query<Entity, With<AIController>>, 
+    lod_query: &Query<Option<&AILevelOfDetail>>, 
+    pawn_query: &Query<Option<&Pawn>>,
+    utility_curve_registry: &Option<Res<UtilityCurveRegistry>>,
+    no_match_strategy_config: &Option<Res<NoCurveMatchStrategyConfig>>,
+    commands: &mut Commands,
 ) {
     #[cfg(feature = "logging")]
     bevy::log::debug!(
-        "AiDecisionInitiated Event fired, running Decision Engine for Entity {} (Request: {:?})", 
+        "decision_engine: Running Decision Engine for Entity {} (Request: {:?})", 
         event.entity,
         event.request_key,
     );
-    // Marks that SOMEONE has done some AI processing in this world-loop tick. 
-    // This is currently mainly used to disable unnecessary duplicate reinits 
-    // until the next time some AI decides to run and will actually use them.
-    commands.trigger(SomeAiDecisionProcessed);
 
-    let audience = event.event_target();
+    let audience = event.entity;
 
     let exist_check = entity_checker.get(audience);
+
     if exist_check.is_err() {
         // Early termination - the AI the decision was requested for either got despawned or the request 
         // was malformed and was pointed at something that was not an AI in the first place.
         #[cfg(feature = "logging")]
         bevy::log::debug!("decision_engine: Decision request target {:?} is not an AI - ignoring the request.", audience);
+        
         commands.write_message(
             NoDecisionMessage {
                 entity: Some(event.entity),
                 request_key: event.request_key,
-                comment: Some("Target is not an AI!\0"),
+                comment: Some("decision_engine: Target is not an AI!\0"),
             }
         );
         return;
@@ -223,7 +339,7 @@ pub fn decision_engine(
             NoDecisionMessage {
                 entity: Some(event.entity),
                 request_key: event.request_key,
-                comment: Some("Target LOD is below the processing threshold.\0"),
+                comment: Some("decision_engine: Target LOD is below the processing threshold.\0"),
             }
         );
         return;
@@ -233,10 +349,6 @@ pub fn decision_engine(
     // If any batch Score dips below this, we can discard the whole batch immediately 
     // as it cannot possibly beat the current best.
     let mut best_scoring_triple: Option<(ActionScore, ActionTemplateRef, ActionContextRef)> = None;
-
-    // Best score reached for this ActionTemplate
-    // This is a bit more 'local' than the per-AI score
-    let mut best_scoring_template: Option<(ActionTemplateRef, ActionScore)> = None;
     
     let maybe_smartobjects = &event.smart_objects;
     let maybe_pawn = pawn_query.get(audience).ok().flatten().cloned();
@@ -252,7 +364,7 @@ pub fn decision_engine(
             commands.write_message(NoDecisionMessage {
                 entity: Some(event.entity),
                 request_key: event.request_key.clone(),
-                comment: Some("Target has no SmartObjects available.\0"),
+                comment: Some("decision_engine: Target has no SmartObjects available.\0"),
             });
             return;
         }
@@ -261,7 +373,17 @@ pub fn decision_engine(
 
     let available_actions = smartobjects.actionset_refs.iter().filter_map(
         |actionset_key| {
-            let maybe_act = actionset_store.map_by_name.get(actionset_key);
+            let maybe_act = actionset_store.map_by_name.get(
+                // This is a bit funny - we're double as-ref-ing to convert the Cranium 
+                // type to a standard Arc<T>, then again to convert the Arc<T> to &T.
+                actionset_key
+                .as_ref()
+                .as_ref()
+            ).or_else(|| {
+                #[cfg(feature = "logging")]
+                bevy::log::warn!("decision_engine: Unrecognized ActionSet key: {actionset_key:?}");
+                None 
+            });
             maybe_act
         }
     )
@@ -269,7 +391,6 @@ pub fn decision_engine(
         acts.actions
         .iter()
         .cloned()
-        .map(|act| ThreadSafeRef::new(act))
     });
 
     #[cfg(feature = "logging")]
@@ -303,6 +424,10 @@ pub fn decision_engine(
             );
             continue;
         }
+
+        // Best score reached for this ActionTemplate
+        // This is a bit more 'local' than the per-AI score
+        let mut best_scoring_template: Option<(ActionTemplateRef, ActionScore)> = None;
 
         #[cfg(feature = "logging")]
         bevy::log::debug!(
@@ -348,7 +473,7 @@ pub fn decision_engine(
                     res.expect("decision_engine: ContextFetcher lock guard errored out without aborting - this should not be possible!")
                 };
 
-                if let Err(err) = entity_res {
+                if let Err(_err) = entity_res {
                     // If we got here, the error comes from a ContextFetcher.
                     // That means it's bad (user needs to fix their code), but not fatal 
                     // (other CFs can happily keep running; even this one may work for
@@ -359,7 +484,7 @@ pub fn decision_engine(
                         "decision_engine: AI {:?} - ContextFetcher '{:?}' errored: {:?}", 
                         &audience, 
                         &action_template.context_fetcher_name, 
-                        &err,
+                        &_err,
                     );
 
                     continue;
@@ -556,7 +681,7 @@ pub fn decision_engine(
                             };
 
                             // Only really needed if we don't break on poisoned locks.
-                            res.expect("Consideration failed - lock poisoned!")
+                            res.expect("decision_engine: Consideration failed - lock poisoned!")
                         };
 
                         let raw_score = match run_res {
@@ -571,35 +696,43 @@ pub fn decision_engine(
                                 curr_score = types::MIN_CONSIDERATION_SCORE;
                                 break;
                             },
-                            Ok(maybe_val) => match maybe_val {
-                                Some(val) => val,
-                                None => {
-                                    // A None return value signifies something went wrong, but it's not worth crashing over. 
-                                    // 
-                                    // Usually, this is an issue with either the Context or the Pawn not satisfying the Consideration 
-                                    // invariants (for example, a Consideration requires a Pawn, but it is null, or the Contexts should 
-                                    // all have SomeRandomComponent but the ContextFetcher returned one without it somehow).
-                                    //
-                                    // This is distinct from returning zero, as zero 
-                                    #[cfg(feature = "logging")]
-                                    bevy::log::info!(
-                                        "decision_engine: AI {:?} - Consideration '{:}' returned a None score, indicating a nonfatal error. Defaulting to zero score.", 
-                                        &audience, 
-                                        &cons.consideration_name, 
-                                    );
-                                    curr_score = types::MIN_CONSIDERATION_SCORE;
-                                    skip_this_context = true; 
-                                    break;
-                                }
-                            }
+                            Ok(maybe_val) => maybe_val.unwrap_or_else(|| {
+                                // A None return value signifies something went wrong, but it's not worth crashing over. 
+                                // 
+                                // Usually, this is an issue with either the Context or the Pawn not satisfying the Consideration 
+                                // invariants (for example, a Consideration requires a Pawn, but it is null, or the Contexts should 
+                                // all have SomeRandomComponent but the ContextFetcher returned one without it somehow).
+                                #[cfg(feature = "logging")]
+                                bevy::log::info!(
+                                    "decision_engine: AI {:?} - Consideration '{:}' returned a None score, indicating a nonfatal error. Defaulting to zero score.", 
+                                    &audience, 
+                                    &cons.consideration_name, 
+                                );
+                                types::MIN_CONSIDERATION_SCORE
+                            })
                         };
+                        
+                        if raw_score <= types::MIN_CONSIDERATION_SCORE {
+                            // A zero score is valid, but we already know this Context is a lost cause.
+                            // This may arise either from a 'normal' zero or a None due to error; 
+                            // either way, we handle it the same - this Context is not valid, skip.
+                            #[cfg(feature = "logging")]
+                            bevy::log::info!(
+                                "decision_engine: AI {:?} - Consideration '{:}' score is zero, skipping further eval.", 
+                                &audience, 
+                                &cons.consideration_name, 
+                            );
+                            curr_score = types::MIN_CONSIDERATION_SCORE;
+                            skip_this_context = true; 
+                            break
+                        }
 
                         let (true_min, true_max) = match cons.min <= cons.max {
                             true => (cons.min, cons.max),
                             false => {
                                 #[cfg(feature = "logging")]
                                 bevy::log::error!(
-                                    "Min/Max values for Consideration {:?} in Action {:?} 
+                                    "decision_engine: Min/Max values for Consideration {:?} in Action {:?} 
                                     were flipped, min={:?} > max={:?}. 
                                     They have been flipped back so Min<=Max for you for now. 
                                     This fixup is not guaranteed to be in place in future versions of the library!",
@@ -616,11 +749,11 @@ pub fn decision_engine(
                         if true_span == 0. {
                             #[cfg(feature = "logging")]
                             bevy::log::warn!(
-                                "Min/Max values for Consideration {:?} in Action {:?} 
-                                are both zero! min={:?}, max={:?}. 
+                                "decision_engine: Span of Min/Max values for Consideration {:?} 
+                                in Action {:?} is zero! min={:?}, max={:?}. 
                                 This would result in a division-by-zero and will instead be  
                                 interpreted as a disabled Consideration and ignored. If you did not  
-                                expect both values to be zero, you should investigate the Action spec.",
+                                expect both values to be equal, you should investigate the Action spec.",
                                 cons.consideration_name,
                                 &action_template.name,
                                 cons.min,
@@ -658,6 +791,19 @@ pub fn decision_engine(
                             score,
                             curr_score,
                         );
+
+                        if curr_score < types::MIN_CONSIDERATION_SCORE {
+                            #[cfg(feature = "logging")]
+                            bevy::log::debug!(
+                                "decision_engine: AI {:?} - Consideration '{:}' for Action {:?} - curr_score {:?} is below the minimum acceptable value of {}, discarding the Context.",
+                                audience,
+                                cons.consideration_name,
+                                &action_template.name,
+                                curr_score,
+                                types::MIN_CONSIDERATION_SCORE,
+                            );
+                            skip_this_context = true; break;
+                        }
 
                         // There is a superior Context for this ActionTemplate.
                         // We don't need to bother checking other Considerations for this Context, 
@@ -716,7 +862,7 @@ pub fn decision_engine(
                 false => {
                     #[cfg(feature = "logging")]
                     bevy::log::debug!(
-                        "AI {:?} - Score for Action {:?} = {:?} is below the current best of {:?}. Ignoring.",
+                        "decision_engine: AI {:?} - Score for Action {:?} = {:?} is below the current best of {:?}. Ignoring.",
                         &audience,
                         &action_template.name,
                         prioritized_score,
@@ -726,7 +872,7 @@ pub fn decision_engine(
                 true => {
                     #[cfg(feature = "logging")]
                     bevy::log::debug!(
-                        "AI {:?} - Score for Action {:?} = {:?} beats the current best of {:?}. Promoting to new best.",
+                        "decision_engine: AI {:?} - Score for Action {:?} = {:?} beats the current best of {:?}. Promoting to new best.",
                         &audience,
                         &action_template.name,
                         prioritized_score,
@@ -744,7 +890,7 @@ pub fn decision_engine(
         commands.write_message(NoDecisionMessage {
             entity: Some(event.entity),
             request_key: event.request_key.clone(),
-            comment: Some("Decision Engine run aborted due to a serious error!\0"),
+            comment: Some("decision_engine: Decision Engine run aborted due to a serious error!\0"),
         });
         return;
     }
@@ -777,26 +923,49 @@ pub fn decision_engine(
                 &best_score,
             );
 
-            let pick_evt = AiActionPicked {
-                entity: audience.entity(),
+            let payload = AiActionPickedPayload {
                 action_key: best_template.action_key.to_owned(),
                 action_name: best_template.name.to_owned(),
                 action_context: best_context.to_owned(),
                 action_score: best_score,
-                request_key: event.request_key
+                request_key: event.request_key,
+                // The template is the only place this declaration lives; carry it on the decision so
+                // the FFI layer can honour it without reaching back into the ActionSet.
+                single_valued_context: best_template.single_valued_context,
             };
 
-            commands.trigger(pick_evt);
+            if decision_engine_config.emit_picked_event {
+                let pick_evt = AiActionPickedEvent {
+                    entity: audience.entity(),
+                    payload: payload.clone(),
+                };
+
+                commands.trigger(pick_evt);
+            }
+
+            if decision_engine_config.write_picked_message {
+                let pick_msg = AiActionPickedMessage {
+                    entity: audience.entity(),
+                    payload: payload.clone(),
+                };
+
+                commands.write_message(pick_msg);
+            }
         }
     }
 }
 
-pub fn trigger_dispatch_to_user_actions(
-    trigger: On<crate::events::AiActionPicked>,
+/// An Observer system that turns AiActionPickedEvents into user code dispatches.
+/// 
+/// This and `trigger_dispatch_to_user_actions_messagebased` are two different impls 
+/// for the same core purpose, triggering the dispatch machinery (running on its own schedule).
+pub fn trigger_dispatch_to_user_actions_eventbased(
+    trigger: On<crate::events::AiActionPickedEvent>,
     mut writer: MessageWriter<crate::events::AiActionDispatchToUserCode>,
 ) {
     let event = trigger.event();
-    let action_key = &event.action_key;
+    let action_key = &event.payload.action_key;
+
     #[cfg(feature = "logging")]
     bevy::log::debug!(
         "dispatch_to_user_actions - Running for Action {:?} for Pick Event {:?}",
@@ -806,11 +975,44 @@ pub fn trigger_dispatch_to_user_actions(
     let message = crate::events::AiActionDispatchToUserCode::new(
         event.entity, 
         action_key.to_owned(), 
-        event.action_name.to_owned(), 
-        event.action_context, 
-        event.action_score
+        event.payload.action_name.to_owned(), 
+        event.payload.action_context.to_owned(), 
+        event.payload.action_score
     );
+
     writer.write(message);
+}
+
+/// A Message-processing system that turns AiActionPickedMessages into user code dispatches.
+/// 
+/// This and `trigger_dispatch_to_user_actions_eventbased` are two different impls 
+/// for the same core purpose, triggering the dispatch machinery (running on its own schedule).
+/// 
+/// This is a pretty thin translation layer between two Messages, mainly for the purpose of allowing 
+/// this bridge and the dispatch to live in well-defined stages of the overall schedule.
+pub fn trigger_dispatch_to_user_actions_messagebased(
+    mut reader: MessageReader<crate::events::AiActionPickedMessage>,
+    mut writer: MessageWriter<crate::events::AiActionDispatchToUserCode>,
+) {
+    for msg in reader.read() {
+        let action_key = &msg.payload.action_key;
+
+        #[cfg(feature = "logging")]
+        bevy::log::debug!(
+            "dispatch_to_user_actions - Running for Action {:?} for Pick msg {:?}",
+            action_key, msg
+        );
+
+        let message = crate::events::AiActionDispatchToUserCode::new(
+            msg.entity, 
+            action_key.to_owned(), 
+            msg.payload.action_name.to_owned(), 
+            msg.payload.action_context.to_owned(), 
+            msg.payload.action_score
+        );
+
+        writer.write(message);
+    }
 }
 
 pub fn handle_dispatch_to_user_actions(
@@ -841,7 +1043,7 @@ pub fn handle_dispatch_to_user_actions(
         };
 
         let ai = msg.entity;
-        let ctx = msg.action_context;
+        let ctx = msg.action_context.clone();
         let pawn = pawn_query
             .get(ai)
             .ok().flatten()

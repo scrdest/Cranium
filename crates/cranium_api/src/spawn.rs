@@ -82,9 +82,7 @@ pub struct HostSpawnRequestMsg<I: HostIdType> {
 /// Signals a successful Spawn request  - consumed and re-emitted to the output channel as feedback.
 #[derive(Debug, Message)]
 pub struct HostSpawnResponseSuccessMsg<I: HostIdType> {
-    pub entity: Entity,
     pub host_id: I,
-    pub comments: Option<Arc<String>>,
     pub request_key: RequestKey,
 }
 
@@ -250,9 +248,7 @@ pub fn process_remote_spawn_entity_request<I: HostIdType + 'static>(
                 }
                 
                 Some(HostSpawnResponseSuccessMsg {
-                    entity: entity_id, 
                     host_id: request.host_id.clone(), 
-                    comments: None,
                     request_key: request.request_key.clone(),
                 })
             })

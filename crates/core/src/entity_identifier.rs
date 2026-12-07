@@ -29,11 +29,11 @@ impl From<(bevy::prelude::Entity, String)> for EntityIdentifier {
     }
 }
 
-impl Into<bevy::prelude::Entity> for EntityIdentifier {
-    fn into(self) -> bevy::prelude::Entity {
-        match self {
-            Self::Entity(e) => e,
-            Self::EntityAndName(e, _) => e,
+impl From<EntityIdentifier> for bevy::prelude::Entity {
+    fn from(value: EntityIdentifier) -> Self {
+        match value {
+            EntityIdentifier::Entity(e) => e,
+            EntityIdentifier::EntityAndName(e, _) => e,
         }
     }
 }
@@ -72,7 +72,8 @@ impl PartialEq for EntityIdentifier {
         match (self, other) {
             (Self::Entity(l0), Self::Entity(r0)) => l0 == r0,
             (Self::EntityAndName(l0, _), Self::EntityAndName(r0, _)) => l0 == r0,
-            _ => false,
+            (Self::Entity(l0), Self::EntityAndName(r0, _)) => l0 == r0,
+            (Self::EntityAndName(l0, _), Self::Entity(r0)) => l0 == r0,
         }
     }
 }

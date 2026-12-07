@@ -36,10 +36,9 @@ use bevy::prelude::*;
 use serde::{Serialize, Deserialize};
 
 use crate::considerations::ConsiderationData;
-use crate::types::{self, ActionContextRef, CraniumList, CraniumKvMap};
+use crate::types::{self, ActionContextRef, CraniumKvMap, CraniumList};
 use crate::identifiers::{ContextFetcherIdentifier};
 
-pub type ActionContext = Entity;
 pub type ActionKey = String;
 
 /// An Action is effectively an ActionTemplate + a selected ActionContext. 
@@ -90,6 +89,20 @@ pub struct ActionTemplate {
     // AI LODs: 
     pub lod_min: Option<types::AiLodLevelPrimitive>,
     pub lod_max: Option<types::AiLodLevelPrimitive>,
+
+    /// Declares that this Action's Context carries a single value, so consumers may take a cheaper 
+    /// single-value path for it instead of walking a keyed map.
+    /// 
+    /// This is an OPT-IN assertion, not an inference: it is the Action author saying "this context 
+    /// has exactly one slot, and I accept the cheaper representation". Consumers that honour it take 
+    /// responsibility for the claim, much like an opt-in compiler flag. Cranium never trusts it 
+    /// blindly — if the declaration does not hold at encode time (several slots, a dropped slot, a 
+    /// value with no faithful text form) it falls back to the full keyed representation and flags 
+    /// the mismatch rather than emitting a misleading payload.
+    /// 
+    /// Defaults to `false`, so existing ActionSets are unaffected and `Multi` stays the default.
+    #[cfg_attr(any(feature = "actionset_loader"), serde(default))]
+    pub single_valued_context: bool,
 }
 
 impl ActionTemplate {
@@ -114,13 +127,23 @@ impl ActionTemplate {
             action_key: action_key.into(),
             lod_min: lod_min,
             lod_max: lod_max,
+            single_valued_context: false,
         }
+    }
+
+    /// Opts this Action into the single-value fast path for its Context.
+    /// 
+    /// Only do this if the ContextFetcher this Action uses fills exactly one slot: the assertion is 
+    /// trusted by consumers, and a violated one costs a fallback at encode time.
+    pub fn with_single_valued_context(mut self) -> Self {
+        self.single_valued_context = true;
+        self
     }
 
     /// Checks if this template should be processed at a given LOD.
     pub fn is_within_lod_range(&self, lod: &Option<crate::lods::AILevelOfDetailValue>) -> bool {
         let qry_lod = lod.map(|lv| lv.to_primitive()).unwrap_or(crate::lods::LOD_NORMAL);
-        let min = self.lod_min.unwrap_or(crate::lods::LOD_NORMAL);
+        let min = self.lod_min.unwrap_or(crate::lods::LOD_ELEVATED);
         let max = self.lod_max.unwrap_or(crate::lods::LOD_MINIMAL);
         qry_lod >= min && qry_lod <= max
     }
@@ -247,16 +270,8 @@ impl AcceptsActionHandlerRegistrations for World {
     ) -> &mut Self {
         let system_key: ActionKey = key.into();
         let callback = trigger_fn.into();
-        let cell = self.as_unsafe_world_cell();
 
-        let mut system_registry = match unsafe { cell.world_mut() }.get_non_send_resource_mut::<ActionHandlerKeyToSystemMap>() {
-            Some(registry) => registry,
-            None => {
-                unsafe { cell.world_mut() }.init_resource::<ActionHandlerKeyToSystemMap>();
-                unsafe { cell.world_mut() }.get_resource_mut::<ActionHandlerKeyToSystemMap>().unwrap()
-            }
-        };
-
+        let mut system_registry = self.get_resource_or_init::<ActionHandlerKeyToSystemMap>();
         let old = system_registry.mapping.insert(
             system_key.to_owned(), 
             callback

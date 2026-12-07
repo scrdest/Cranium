@@ -12,6 +12,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::platform::prelude::String;
 
 pub use crate::thread_safe_wrapper::ThreadSafeRef;
+pub use crate::reflectmap::{ReflectMap, ReflectMapTypeMarker};
 
 #[cfg(all(feature = "std", not(feature = "nostd_support")))]
 mod std_types {
@@ -20,24 +21,46 @@ mod std_types {
     /// A standardized Cranium type for Read-Write Locks (i.e. std::sync::RwLock<T> or similar)
     pub type CraniumRwLock<T> = bevy::platform::sync::RwLock<T>;
 
+    /// A standardized Cranium type for Mutexes. Stuff like query reinit is guaranteed-singlethreded, 
+    /// which means that the RwLock is unnecessary overhead.
+    pub type CraniumMutex<T> = bevy::platform::sync::Mutex<T>;
+
     /// A standardized Cranium type for dynamic arrays (i.e. Vec<T> or equivalents)
     pub type CraniumList<T> = bevy::platform::prelude::Vec<T>;
 
     /// A standardized Cranium type for key-value maps (generally hashmaps; HashMap or equivalent)
     pub type CraniumKvMap<K, V> = bevy::platform::collections::HashMap<K, V>;
+
+    /// A standardized Cranium type for Copy-on-Write pointers
+    pub type CraniumCow<'a, T> = std::borrow::Cow<'a, T>;
+
+    /// The actual key (not type marker) for ReflectMaps. 
+    pub type ReflectMapKey = CraniumCow<'static, str>;
 }
 
 #[cfg(all(any(feature = "nostd_support")))]
 mod nostd_types {
     //! std-free implementations 
+    extern crate alloc;
+
     /// A standardized Cranium type for Read-Write Locks (i.e. std::sync::RwLock<T> or similar)
     pub type CraniumRwLock<T> = bevy::platform::sync::RwLock<T>;
+
+    /// A standardized Cranium type for Mutexes. Stuff like query reinit is guaranteed-singlethreded, 
+    /// which means that the RwLock is unnecessary overhead.
+    pub type CraniumMutex<T> = bevy::platform::sync::Mutex<T>;
 
     /// A standardized Cranium type for dynamic arrays (i.e. Vec<T> or equivalents)
     pub type CraniumList<T> = bevy::platform::prelude::Vec<T>;
 
     /// A standardized Cranium type for key-value maps (generally hashmaps; HashMap or equivalent)
     pub type CraniumKvMap<K, V> = bevy::platform::collections::HashMap<K, V>;
+
+    /// A standardized Cranium type for Copy-on-Write pointers
+    pub type CraniumCow<'a, T> = alloc::borrow::Cow<'a, T>;
+
+    /// The actual key (not type marker) for ReflectMaps. 
+    pub type ReflectMapKey = CraniumCow<'static, str>;
 }
 
 // If nostd_support is enabled, it takes precedence over std. 
@@ -66,14 +89,16 @@ pub const MAX_CONSIDERATION_SCORE: ActionScore = 1.;
 pub type ActionTemplate = crate::actions::ActionTemplate;
 pub type ActionTemplateRef = ThreadSafeRef<ActionTemplate>;
 
-pub type ActionContext = crate::actions::ActionContext;
-pub type ActionContextRef = ActionContext; // currently Entity, which is Copy and serves as a reference copied.
+pub type ActionContext = crate::context::Context;
+pub type ActionContextRef = ThreadSafeRef<ActionContext>; 
 pub type ActionContextList = CraniumList<ActionContextRef>;
 
 // Type aliases - to express intent better.
 pub type AiEntity = bevy::prelude::Entity;
 pub type PawnEntity = bevy::prelude::Entity;
 pub type PawnEntityRef = Option<PawnEntity>;
+
+pub use crate::context::Context;
 
 pub use crate::context_fetchers::ContextFetcherInputs;
 pub use crate::context_fetchers::ContextFetcherOutputs;
@@ -87,7 +112,8 @@ pub use crate::considerations::IntoConsiderationSystem;
 
 pub type SmartObjects = crate::smart_object::SmartObjects;
 
-pub type ActionSetRef = String;
+pub type RawActionSetRef = String;
+pub type ActionSetRef = ThreadSafeRef<RawActionSetRef>;
 pub type ActionSetsRef = ThreadSafeRef<CraniumList<ActionSetRef>>;
 
 pub type EntityIdentifier = crate::entity_identifier::EntityIdentifier;

@@ -1,7 +1,7 @@
 [package]
 name = "cranium-core"
 description = "Core code for a fast, modular, no_std-friendly, batteries-included library for Game AI written in Rust."
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MPL-2.0"
 keywords = ["ai", "gamedev", "utility-ai", "bevy"]
@@ -9,18 +9,19 @@ categories = ["game-development", "no-std"]
 repository = "https://github.com/scrdest/Cranium"
 
 [dependencies]
-bevy = { version = ">=0.19.0, <0.20.0", default-features = false, features = ["bevy_animation"]}
+bevy = { version = "0.20.1", default-features = false, features = ["bevy_animation", "bevy_curve"]}
 serde = { version = "1.0.219", features = ["derive"], optional = true}
+serde_json = { version = "1.0.141", optional = true}
 
 [dev-dependencies]
-bevy = { version = ">=0.19.0, <0.20.0", default-features = false, features = [
+bevy = { version = "0.20.1", default-features = false, features = [
   "dynamic_linking", 
   "bevy_animation",
   "debug", 
 ]}
 
 [features]
-default = ["std"]
+default = ["std", "reflectmap_persistence"]
 
 # Provides a way to load ActionSets as Assets from the filesystem.
 actionset_loader = [
@@ -28,6 +29,19 @@ actionset_loader = [
     "bevy/bevy_asset",
     "bevy/serialize",
 ]
+
+# Enables saving/loading ReflectMap types
+reflectmap_persistence = [
+    "dep:serde", 
+    "dep:serde_json", 
+    "bevy/serialize",
+]
+
+# Switches ReflectMaps to use the user-defined NAME value as the type marker key, 
+# rather than using the typepath (which is the default). Using NAMEs runs the risk 
+# of key collisions with NAMEs defined elsewhere in your code, but on the flipside, 
+# buys you a guarantee that the keys won't change even if you refactor your code.
+reflectmap_keys_by_name_const = []
 
 std = ["bevy/std"]
 debug = ["bevy/debug"]

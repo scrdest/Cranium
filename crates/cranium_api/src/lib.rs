@@ -10,11 +10,16 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! update the state of the World to keep the AI decisions sane, etc.
 #![no_std]
 
+extern crate alloc;
+
 pub(crate) mod api;
 pub(crate) mod channels;
+pub mod context_payload;
 pub(crate) mod heartbeat;
 pub(crate) mod plugin;
 pub(crate) mod spawn;
+
+#[cfg(feature = "register_common_types")]
 pub(crate) mod type_registrations;
 
 pub use api::*;

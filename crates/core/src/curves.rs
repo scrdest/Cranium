@@ -38,13 +38,13 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //!    more performant due to the lack of an Arc<T> overhead and a secondary registry lookup.
 //! 4) The methods of UtilityCurveExt - if you are planning to create custom Utility Curves, this  
 //!    trait provides constructors for various transforms that are still valid as Utility Curves.
-use bevy::math::{self, curve::CurveExt, Curve, curve::Interval};
+use bevy::curve::{Curve, CurveExt, Interval};
 use bevy::platform::prelude::{String, ToOwned};
 use bevy::platform::sync::Arc;
 use crate::types::{ActionScore, CraniumKvMap, MIN_CONSIDERATION_SCORE, MAX_CONSIDERATION_SCORE};
 
 // Reexporting some common basic Bevy Curves for easy access when building custom user Curves.
-pub use bevy::math::curve::{LinearCurve, QuadraticInCurve, QuadraticInOutCurve, ExponentialInCurve, CubicInCurve};
+pub use bevy::curve::{LinearCurve, QuadraticInCurve, QuadraticInOutCurve, ExponentialInCurve, CubicInCurve};
 
 /// Curve functions suitable for Utility scoring purposes.
 /// 
@@ -202,7 +202,7 @@ impl UtilityBinaryCurve {
     fn new() -> Self { Self {} }
 }
 
-impl math::curve::Curve<ActionScore> for UtilityBinaryCurve {
+impl bevy::curve::Curve<ActionScore> for UtilityBinaryCurve {
     fn domain(&self) -> Interval {
         Interval::UNIT
     }
@@ -252,9 +252,9 @@ impl UtilityCurve for UtilityBinaryCurve {}
 /// This most likely is an extremely niche use-case - but you do you!
 #[derive(Clone)]
 pub struct HalfwayMirrorCurve<C: UtilityCurve> {
-    wrapped_curve: math::curve::LinearReparamCurve<
+    wrapped_curve: bevy::curve::LinearReparamCurve<
         ActionScore, 
-        math::curve::PingPongCurve<ActionScore, C>
+        bevy::curve::PingPongCurve<ActionScore, C>
     >
 }
 
@@ -324,7 +324,7 @@ impl<A: UtilityCurve, B: UtilityCurve> From<(A, B)> for AverageCurve<A, B> {
     }
 }
 
-impl<A: UtilityCurve, B: UtilityCurve> math::curve::Curve<ActionScore> for AverageCurve<A, B> {
+impl<A: UtilityCurve, B: UtilityCurve> bevy::curve::Curve<ActionScore> for AverageCurve<A, B> {
     fn domain(&self) -> Interval {
         Interval::UNIT
     }
@@ -496,37 +496,37 @@ pub const CONST_THREEQUARTER_CURVE: UtilityConstantCurve = UtilityConstantCurve:
 // We clamp the outputs anyway, but it would be confusing.
 
 // Supported easing curves
-impl UtilityCurve for math::curve::CircularInCurve {}
-impl UtilityCurve for math::curve::CircularInOutCurve {}
-impl UtilityCurve for math::curve::CircularOutCurve {}
+impl UtilityCurve for bevy::curve::CircularInCurve {}
+impl UtilityCurve for bevy::curve::CircularInOutCurve {}
+impl UtilityCurve for bevy::curve::CircularOutCurve {}
 impl UtilityCurve for CubicInCurve {}
-impl UtilityCurve for math::curve::CubicInOutCurve {}
-impl UtilityCurve for math::curve::CubicOutCurve {}
+impl UtilityCurve for bevy::curve::CubicInOutCurve {}
+impl UtilityCurve for bevy::curve::CubicOutCurve {}
 impl UtilityCurve for ExponentialInCurve {}
-impl UtilityCurve for math::curve::ExponentialInOutCurve {}
-impl UtilityCurve for math::curve::ExponentialOutCurve {}
+impl UtilityCurve for bevy::curve::ExponentialInOutCurve {}
+impl UtilityCurve for bevy::curve::ExponentialOutCurve {}
 impl UtilityCurve for LinearCurve {}
 impl UtilityCurve for QuadraticInCurve {}
 impl UtilityCurve for QuadraticInOutCurve {}
-impl UtilityCurve for math::curve::QuadraticOutCurve {}
-impl UtilityCurve for math::curve::QuarticInCurve {}
-impl UtilityCurve for math::curve::QuarticInOutCurve {}
-impl UtilityCurve for math::curve::QuarticOutCurve {}
-impl UtilityCurve for math::curve::QuinticInCurve {}
-impl UtilityCurve for math::curve::QuinticInOutCurve {}
-impl UtilityCurve for math::curve::QuinticOutCurve {}
-impl UtilityCurve for math::curve::SineInCurve {}
-impl UtilityCurve for math::curve::SineInOutCurve {}
-impl UtilityCurve for math::curve::SineOutCurve {}
-impl UtilityCurve for math::curve::SmoothStepCurve {}
-impl UtilityCurve for math::curve::SmoothStepInCurve {}
-impl UtilityCurve for math::curve::SmoothStepOutCurve {}
-impl UtilityCurve for math::curve::SmootherStepCurve {}
-impl UtilityCurve for math::curve::SmootherStepInCurve {}
-impl UtilityCurve for math::curve::SmootherStepOutCurve {}
+impl UtilityCurve for bevy::curve::QuadraticOutCurve {}
+impl UtilityCurve for bevy::curve::QuarticInCurve {}
+impl UtilityCurve for bevy::curve::QuarticInOutCurve {}
+impl UtilityCurve for bevy::curve::QuarticOutCurve {}
+impl UtilityCurve for bevy::curve::QuinticInCurve {}
+impl UtilityCurve for bevy::curve::QuinticInOutCurve {}
+impl UtilityCurve for bevy::curve::QuinticOutCurve {}
+impl UtilityCurve for bevy::curve::SineInCurve {}
+impl UtilityCurve for bevy::curve::SineInOutCurve {}
+impl UtilityCurve for bevy::curve::SineOutCurve {}
+impl UtilityCurve for bevy::curve::SmoothStepCurve {}
+impl UtilityCurve for bevy::curve::SmoothStepInCurve {}
+impl UtilityCurve for bevy::curve::SmoothStepOutCurve {}
+impl UtilityCurve for bevy::curve::SmootherStepCurve {}
+impl UtilityCurve for bevy::curve::SmootherStepInCurve {}
+impl UtilityCurve for bevy::curve::SmootherStepOutCurve {}
 
 // A reverse of any valid curve is still a valid curve
-impl<U: UtilityCurve> UtilityCurve for math::curve::ReverseCurve<ActionScore, U> {}
+impl<U: UtilityCurve> UtilityCurve for bevy::curve::ReverseCurve<ActionScore, U> {}
 
 /// Specifies the transform used by the UtilityCurveSampler. 
 /// - FORWARD => pass-through to `UtilityCurve::sample_safe()`.
@@ -672,7 +672,7 @@ pub enum SupportedUtilityCurve {
     /// 
     /// Use sparingly; it's included for completeness, but seeing it in production code 
     /// is most likely an AI design smell - your ContextFetchers might need improving instead.
-    Equals(UtilityCurveSampler<HalfwayMirrorCurve<UtilityBinaryCurve>>),
+    Equals(UtilityCurveSampler<UtilityBinaryCurve>),
 
     /// A Curve that essentially acts as an if-statement: `t != 1.0` where `t` is normalized input.
     /// 
@@ -686,7 +686,7 @@ pub enum SupportedUtilityCurve {
     /// 
     /// Use sparingly; it's included for completeness, but seeing it in production code 
     /// is most likely an AI design smell - your ContextFetchers might need improving instead.
-    NotEquals(UtilityCurveSampler<HalfwayMirrorCurve<UtilityBinaryCurve>>),
+    NotEquals(UtilityCurveSampler<UtilityBinaryCurve>),
 
     /// A monotonically increasing 'high-pass' Curve where t<=min returns 0.0, 
     /// t>=max returns 1.0, and every value in between is LERPed. 
@@ -956,12 +956,12 @@ pub fn resolve_curve_from_name<S: core::borrow::Borrow<str>>(curve_name: S) -> O
         "ConstMax" => Some(SupportedUtilityCurve::ConstMax(CURVE_CONST_MAX)),
         "ConstHalf" => Some(SupportedUtilityCurve::ConstHalf(CURVE_CONST_HALF)),
         "AtLeast" => Some(SupportedUtilityCurve::AtLeast(CURVE_ATLEAST)),
-        "LessThan" => Some(SupportedUtilityCurve::AtLeast(CURVE_LESSTHAN)),
+        "LessThan" => Some(SupportedUtilityCurve::LessThan(CURVE_LESSTHAN)),
         "Equals" => Some(SupportedUtilityCurve::Equals(
-            UtilityCurveSampler::new_forward(UtilityBinaryCurve::new().halfway_mirror())
+            UtilityCurveSampler::new_forward(UtilityBinaryCurve::new())
         )),
-        "NotEquals" => Some(SupportedUtilityCurve::Equals(
-            UtilityCurveSampler::new_inverse(UtilityBinaryCurve::new().halfway_mirror())
+        "NotEquals" => Some(SupportedUtilityCurve::NotEquals(
+            UtilityCurveSampler::new_inverse(UtilityBinaryCurve::new())
         )),
         "Linear" => Some(SupportedUtilityCurve::Linear(CURVE_LINEAR)),
         "AntiLinear" => Some(SupportedUtilityCurve::AntiLinear(CURVE_ANTILINEAR)),
@@ -984,7 +984,7 @@ pub fn resolve_curve_from_name<S: core::borrow::Borrow<str>>(curve_name: S) -> O
         "QuadGauss" => Some(SupportedUtilityCurve::QuadraticQuasiGauss(
             UtilityCurveSampler::new_forward((QuadraticInOutCurve {}).halfway_mirror())
         )),
-        "AntiQuadGauss" => Some(SupportedUtilityCurve::QuadraticQuasiGauss(
+        "AntiQuadGauss" => Some(SupportedUtilityCurve::AntiQuadraticQuasiGauss(
             UtilityCurveSampler::new_inverse((QuadraticInOutCurve {}).halfway_mirror())
         )),
         _ => None,
@@ -1051,8 +1051,23 @@ impl AcceptsCurveRegistrations for bevy::prelude::World {
         curve: U, 
         key: IS,
     ) -> &mut Self {
+        let str_key = key.into();
+
+        // Do not allow custom keys to shadow builtins! 
+        // We should be using namespaces for user keys, so it shouldn't be a big risk long-term, 
+        // but short-term we may not have proper namespacing discipline in place so it's worth 
+        // being a bit defensive in just in case.
+        let is_static = resolve_curve_from_name(str_key.as_str()).is_some();
+        if is_static {
+            #[cfg(feature = "logging")]
+            bevy::log::warn!(
+                "Curve key {str_key:?} is reserved for static builtins - ignoring the registration!",
+            );
+            return self;
+        }
+
         let mut registry = self.get_resource_or_init::<UtilityCurveRegistry>();
-        let curve_key = crate::types::UtilityCurveKey::from(key.into());
+        let curve_key = crate::types::UtilityCurveKey::from(str_key);
         
         let old = registry.mapping.insert(
             curve_key.to_owned(), 

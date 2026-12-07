@@ -92,6 +92,10 @@ pub mod msgpack_support {
 
 #[cfg(any(all(feature = "cbor_support", feature = "std", not(feature = "nostd_support"))))]
 pub mod cbor_support {
+    // This module is only compiled with `std` on (see the gate above), but the crate itself is
+    // `#![no_std]`, so the crate has to be named explicitly for `std::io::Error` below to resolve.
+    extern crate std;
+
     use super::{ActionSetLoaderBackend, ActionSet};
 
     #[derive(Default, bevy_reflect::Reflect)]
@@ -317,6 +321,36 @@ fn cleanup_timers_for_loaded_actionsets(
     timers.0.remove(&evt.filename);
 }
 
+/// Mirrors a freshly loaded (or hot-reloaded) `ActionSet` into the `ActionSetStore`.
+/// 
+/// This is the step that makes a loaded ActionSet *reachable*. The decision engine resolves an AI's
+/// smart-object keys against that resource - never against assets directly - so a file that loads
+/// but is never mirrored here is invisible to every decision. Keyed on `ActionSet.name` rather than
+/// the file path, because the name is what smart objects reference.
+fn store_loaded_actionset(
+    event: On<ActionSetLoaded>,
+    assets: Res<Assets<ActionSet>>,
+    mut store: ResMut<cranium_core::smart_object::ActionSetStore>,
+) {
+    let evt = event.event();
+
+    let Some(actionset) = assets.get(&evt.asset_handle) else {
+        // The asset was dropped between load and this observer; nothing to mirror.
+        return;
+    };
+
+    #[cfg(feature = "logging")]
+    cranium_core::bevy::log::info!(
+        "Stored ActionSet {:?} (loaded from {:?}) for AI decisions...",
+        actionset.name,
+        evt.filename
+    );
+
+    store
+    .map_by_name
+    .insert(actionset.name.to_owned(), actionset.clone());
+}
+
 
 #[derive(Default, bevy_reflect::Reflect)]
 pub struct ActionSetAssetPlugin<B: ActionSetLoaderBackend>(PhantomData<B>);
@@ -330,8 +364,12 @@ impl<B: ActionSetLoaderBackend + Default> cranium_core::bevy::app::Plugin for Ac
         .init_asset::<ActionSet>()
         .init_asset_loader::<ActionSetLoader<B>>()
         .init_resource::<AssetLoadTimeouts>()
+        // Idempotent: `CraniumPlugin` also initialises this, but the mirror observer needs it even
+        // when this plugin is used without the rest of Cranium's plugin stack.
+        .init_resource::<cranium_core::smart_object::ActionSetStore>()
         .add_observer(load_asset)
         .add_observer(cleanup_timers_for_loaded_actionsets)
+        .add_observer(store_loaded_actionset)
         .add_systems(First, countdown)
         ;
     }
@@ -339,7 +377,8 @@ impl<B: ActionSetLoaderBackend + Default> cranium_core::bevy::app::Plugin for Ac
 
 #[cfg(test)]
 mod tests {
-    use cranium_core::bevy::{app::ScheduleRunnerPlugin, prelude::*};
+    use cranium_core::bevy::app::ScheduleRunnerPlugin;
+
     use cranium_core::bevy::asset::{io::AssetSourceBuilder};
     use crate::ron_support::RonActionSetLoader;
     use crate::yaml_support::YamlActionSetLoader;
@@ -410,6 +449,64 @@ mod tests {
         .add_observer(succeed_on_loaded)
         .add_observer(fail_on_timeout)
         .run();
+    }
+
+    /* ========================================================================
+     * The serde bridge, on its own: no app, no asset server, no task pool.
+     * 
+     * These come first because the app-based tests below run a whole schedule to find out whether a
+     * file parses, and they report the result two seconds later as a timeout. A bridge that recurses
+     * into itself never gets that far - it took down a task-pool thread with a stack overflow, which
+     * points at the loader rather than at the conversion.
+     * ======================================================================*/
+
+    fn assert_simple_actionset(actionset: &ActionSet) {
+        assert_eq!(actionset.name, "test_actionset");
+        assert_eq!(actionset.actions.len(), 1);
+    }
+
+    #[test]
+    fn test_parse_json() {
+        let bytes = include_bytes!("../test_assets/simpleagent.json");
+
+        let actionset = JsonActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        assert_simple_actionset(&actionset);
+    }
+
+    #[test]
+    fn test_parse_ron() {
+        let bytes = include_bytes!("../test_assets/simpleagent.ron");
+
+        let actionset = RonActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        assert_simple_actionset(&actionset);
+    }
+
+    #[test]
+    fn test_parse_yaml() {
+        let bytes = include_bytes!("../test_assets/simpleagent.yaml");
+
+        let actionset = YamlActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        assert_simple_actionset(&actionset);
+    }
+
+    /// Both directions of the bridge, in the one format where the struct name is part of the file.
+    /// 
+    /// Parsing alone would not notice `Serialize` recursing into itself, and RON is what makes the
+    /// wire name of the bridge type a load-bearing detail rather than a comment.
+    #[test]
+    fn an_actionset_round_trips_through_ron() {
+        let bytes = include_bytes!("../test_assets/simpleagent.ron");
+        let original = RonActionSetLoader::from_slice(bytes).expect("the test asset should parse");
+
+        let serialized = ron::to_string(&original).expect("an ActionSet should serialize");
+        let round_tripped = ron::from_str::<ActionSet>(&serialized)
+            .expect("a serialized ActionSet should read back");
+
+        assert_eq!(round_tripped.name, original.name);
+        assert_eq!(round_tripped.actions.len(), original.actions.len());
     }
 
     #[test]

@@ -11,10 +11,9 @@ use cranium_core::bevy::log;
 
 use cranium_bevy_plugin::CraniumPlugin;
 use cranium_ffi::{
-    ApiInMsg, ApiOutMsg, EntityOperation, NativeHostIdType, RequestKey, 
+    ApiInMsg, ApiOutMsg, ApiStatus, EntityOperation, NativeHostIdType, RequestKey,
     ffi_trait::*,
-    FFISpawnRequestBatch,
-    FFIDespawnRequestBatch,
+    FFIActionIdPair, FFIDecisionRequest, FFIIngestedString, FFIRawString, FFISpawnRequest,
 };
 
 use crate::channels;
@@ -30,7 +29,7 @@ pub fn request_heartbeat() {
 
 pub fn create_app() -> App {
     let mut app = App::new();
-    app.add_plugins(CraniumPlugin);
+    app.add_plugins(CraniumPlugin::default());
 
     #[cfg(feature = "logging")]
     let log_level = option_env!("CRANIUM_LOG_LEVEL")
@@ -80,6 +79,28 @@ pub fn configure_for_autorun(mut app: App) -> App {
 pub fn autorun(mut app: App) {
     app
     .run();
+
+    // The server has stopped - either an explicit `cranium_shutdown` or the heartbeat timeout - and
+    // every payload it handed out belongs to an instance that no longer exists. This is a library:
+    // the host process very much survives, and may start another server later, so holding those
+    // payloads would be both a leak and a trap - a stale handle must never be able to read into the
+    // next instance. Clearing here means a host that forgot a release pays for it once, at teardown.
+    let reclaimed = cranium_ffi::BlobStore::clear();
+
+    if reclaimed > 0 {
+        #[cfg(feature = "logging")]
+        log::warn!(
+            "Cranium shut down with {} context payload(s) never released by the host; reclaimed them.",
+            reclaimed
+        );
+        let _ = reclaimed;
+    }
+
+    // Same reasoning for the channels themselves: retiring them is what lets a host start another
+    // server in this process, and it makes any call made in the meantime report `NotStarted` instead
+    // of queueing into a channel nobody is reading. The outbound half stays readable, so a host that
+    // is still draining messages does not lose them.
+    channels::retire();
 }
 
 pub fn create_and_autorun() {
@@ -89,308 +110,365 @@ pub fn create_and_autorun() {
     autorun(app);
 }
 
-pub fn shutdown() -> bool {
-    let success = channels::IN_CHANNEL.get().map(|ch| {
-        ch.send(ApiInMsg::Shutdown).err()
-    })
-    .flatten()
-    .map(|e| {
-        #[cfg(feature = "logging")]
-        log::error!("Cranium channel send error: {}", e);
-        e
-    })
-    .is_none()
-    ;
-
-    success
+pub fn shutdown() -> ApiStatus {
+    channels::send_inbound(ApiInMsg::Shutdown)
 }
 
 pub fn await_message() -> Option<ApiOutMsg> {
-    let msg = channels::OUT_CHANNEL.get().map(|ch| {
-        ch.recv().ok()
-    })
-    .flatten()
-    .map(|m| m.into())
-    ;
-
-    msg
+    let receiver = channels::outbound_receiver()?;
+    receiver.recv().ok().map(|msg| msg.into())
 }
 
 pub fn try_get_message_with_timeout(timeout_milliseconds: u32) -> Option<ApiOutMsg> {
-    let msg = channels::OUT_CHANNEL.get().map(|ch| {
-        ch.recv_timeout(Duration::from_millis(timeout_milliseconds.into())).ok()
-    })
-    .flatten()
-    .map(|m| m.into())
-    ;
-
-    msg
+    let receiver = channels::outbound_receiver()?;
+    receiver
+        .recv_timeout(Duration::from_millis(timeout_milliseconds.into()))
+        .ok()
+        .map(|msg| msg.into())
 }
 
 pub fn try_get_message_with_default_timeout() -> Option<ApiOutMsg> {
     try_get_message_with_timeout(1000)
 }
 
-pub fn write_ping() -> bool {
-    let success = channels::IN_CHANNEL.get().map(|ch| {
-        ch.send(ApiInMsg::Ping).err()
-    })
-    .flatten()
-    .map(|e| {
-        #[cfg(feature = "logging")]
-        log::error!("Cranium channel send error: {}", e);
-        e
-    })
-    .is_none()
-    ;
+/// Declares how this host wants `Context`s serialized on their way out.
+/// 
+/// Call once at startup, after the server is live. Cranium answers with
+/// `ApiOutMsg::ContextFfiNegotiated`, which reports what it will *actually* send: asking for a format
+/// that was not compiled into the library falls back to one that was, rather than failing.
+pub fn write_context_ffi_preferences(format: u16, mode: u16) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::ContextFfiPreferences { format, mode })
+}
 
-    success
+pub fn write_ping() -> ApiStatus {
+    channels::send_inbound(ApiInMsg::Ping)
+}
+
+/// Sends one batch of entity operations down the single inbound channel.
+fn send_sync_batch(ops: Vec<EntityOperation>) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::SyncBatch { ops })
 }
 
 pub fn request_spawn<I: Into<NativeHostIdType>>(
     host_id: I, 
-    components: cranium_ffi::FFIIngestedString, 
+    components: FFIIngestedString, 
     request_key: RequestKey,
-) -> bool {
+) -> ApiStatus {
     // As a UX convenience, spawning entities is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
 
-    let ops = vec![
+    send_sync_batch(vec![
         EntityOperation::UpsertEntity { 
             host_id: host_id.into(), 
             components: components,
             request_key: request_key,
         }
-    ];
-
-    let success = channels::IN_CHANNEL.get().map(|ch| {
-        ch.send(ApiInMsg::SyncBatch { 
-            ops: ops
-        }).err()
-    })
-    .flatten()
-    .map(|e| {
-        #[cfg(feature = "logging")]
-        log::error!("Cranium channel send error: {}", e);
-        e
-    })
-    .is_none()
-    ;
-
-    success
+    ])
 }
 
 pub fn request_despawn<I: Into<NativeHostIdType>>(
     host_id: I,
     request_key: RequestKey,
-) -> bool {
+) -> ApiStatus {
     // As a UX convenience, despawning entities is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
 
-    let ops = vec![
+    send_sync_batch(vec![
         EntityOperation::RemoveEntity { 
             host_id: host_id.into(), 
             request_key: request_key,
         }
-    ];
-
-    let success = channels::IN_CHANNEL.get().map(|ch| {
-        ch.send(ApiInMsg::SyncBatch { 
-            ops: ops
-        }).err()
-    })
-    .flatten()
-    .map(|e| {
-        #[cfg(feature = "logging")]
-        log::error!("Cranium channel send error: {}", e);
-        e
-    })
-    .is_none()
-    ;
-
-    success
+    ])
 }
 
-/// Handles spawning/updating data for a batch of input HostIDs. 
+/// Handles spawning/updating data for a batch of host entities. 
 /// 
-/// Returns a u64 signalling how many items in the batch had been successfully processed. 
+/// Returns the status of the batch as a whole, and how many items were accepted for processing. 
 /// 
-/// In a normal happy-path case, this should be the same as the length of the input batch.
+/// In a normal happy-path case, the count is the length of the input batch. In case of a syntax error
+/// the count stops at the last item before the first bad one, and nothing after it is processed - so
+/// the count also tells you which item was rejected (it is a count, i.e. 1-based, not an index).
 /// 
-/// In case of a syntax error in the request, this will be the count of items up until the 
-/// first failed item, and no further items in the batch will be processed (and therefore, 
-/// the returned u64 can be used to find out the index of the first problematic batch member).
-/// 
-/// In case of a message send error, the returned value will be 0 to signal none of the members 
-/// of the batch will have been processed (as they will never have made it to the actual systems 
-/// that handle the processing, since the message pipe has failed).
-/// 
-/// Note that the returned value is a *count*, not an index (i.e. it's 1-based, not 0-based)!
-pub fn request_spawn_batch<I: Into<NativeHostIdType> + TriviallyFFIReadable + Clone>(
-    batch: FFISpawnRequestBatch<I>, 
+/// Nothing is accepted unless the whole batch reached the server, so a failed send reports 0.
+pub fn request_spawn_batch<I: Into<NativeHostIdType> + Clone>(
+    items: &[(I, FFIIngestedString)],
     request_key: RequestKey,
-) -> u64 {
+) -> (ApiStatus, u64) {
     // As a UX convenience, spawning entities is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
 
-    let mut successful = true;
-    let mut last_processed_idx = 0u64;
-
-    let ops = Vec::from_iter(
-        batch.iter().enumerate().filter_map(|(idx, inp)| {
-            match successful {
-                false => {
-                    None
-                }, 
-                
-                true => {
-                    last_processed_idx = (1+idx) as u64;
-
-                    match unsafe { 
-                        inp.components.try_ffi_read_unsafe() 
-                    } {
-                        Ok(components) => {
-                            Some(EntityOperation::UpsertEntity { 
-                                host_id: inp.host_id.clone().into(), 
-                                components: components, 
-                                request_key 
-                            })
-                        }
-                        Err(e) => {
-                            #[cfg(feature = "logging")]
-                            log::error!("Error parsing Components spec {:?} for request_spawn_batch - {:?}",
-                                inp.components,
-                                e
-                            );
-                            successful = false;
-                            None
-                        }
-                    }
-                }
-            }
+    let ops = items
+        .iter()
+        .map(|(host_id, components)| EntityOperation::UpsertEntity { 
+            host_id: host_id.clone().into(), 
+            components: components.clone(), 
+            request_key: request_key,
         })
-    );
+        .collect();
 
-    let sent = {
-        channels::IN_CHANNEL.get().map(|ch| {
-            ch.send(ApiInMsg::SyncBatch { 
-                ops: ops
-            }).err()
-        })
-        .flatten()
-        .map(|e| {
-            #[cfg(feature = "logging")]
-            log::error!("Cranium channel send error: {}", e);
-            e
-        })
-        .is_none()
-    };
+    let status = send_sync_batch(ops);
 
-    match sent {
-        false => 0, // if nothing was sent, then we effectively processed zero elements
-        true => last_processed_idx
-    }
+    (status, accepted(status, items.len()))
 }
 
-/// Handles despawning Entities for a batch of input HostIDs. 
+/// Handles despawning Entities for a batch of host entities.
 /// 
-/// Returns a u64 signalling how many items in the batch had been successfully processed. 
-/// 
-/// In a normal happy-path case, this should be the same as the length of the input batch.
-/// 
-/// In case of a syntax error in the request, this will be the count of items up until the 
-/// first failed item, and no further items in the batch will be processed (and therefore, 
-/// the returned u64 can be used to find out the index of the first problematic batch member).
-/// 
-/// In case of a message send error, the returned value will be 0 to signal none of the members 
-/// of the batch will have been processed (as they will never have made it to the actual systems 
-/// that handle the processing, since the message pipe has failed).
-/// 
-/// Note that the returned value is a *count*, not an index (i.e. it's 1-based, not 0-based)!
-pub fn request_despawn_batch<I: Into<NativeHostIdType> + TriviallyFFIReadable + Clone>(
-    batch: FFIDespawnRequestBatch<I>, 
+/// See [`request_spawn_batch`] for what the count means.
+pub fn request_despawn_batch<I: Into<NativeHostIdType> + Clone>(
+    items: &[I], 
     request_key: RequestKey,
-) -> u64 {
-    // As a UX convenience, spawning entities is treated as a heartbeat signal too.
+) -> (ApiStatus, u64) {
+    // As a UX convenience, despawning entities is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
 
-    let ops = Vec::from_iter(
-        batch.iter().map(|inp| {
-                EntityOperation::RemoveEntity { 
-                    host_id: inp.host_id.clone().into(), 
-                    request_key 
-                }
-            }
-        )
-    );
+    let ops = items
+        .iter()
+        .map(|host_id| EntityOperation::RemoveEntity { 
+            host_id: host_id.clone().into(), 
+            request_key: request_key,
+        })
+        .collect();
 
-    let ops_size = ops.len();
+    let status = send_sync_batch(ops);
 
-    let sent = channels::IN_CHANNEL.get().map(|ch| {
-        ch.send(ApiInMsg::SyncBatch { 
-            ops: ops
-        }).err()
-    })
-    .flatten()
-    .map(|e| {
-        #[cfg(feature = "logging")]
-        log::error!("Error sending a FFIDespawnRequestBatch - {:?}", e);
-        e
-    })
-    .is_none()
-    ;
-
-    match sent {
-        false => 0,
-        true => ops_size as u64
-    }
+    (status, accepted(status, items.len()))
 }
 
-pub fn request_decision<I: Into<NativeHostIdType>>(host_id: I, request_key: RequestKey) -> bool {
+/// Declares the host's own ID for one of Cranium's Action keys.
+/// 
+/// `ActionChosen` carries the host's identifier for the chosen Action, and Cranium has no way to 
+/// invent one - so every Action key an AI can actually pick must be registered before a decision 
+/// is requested. Without a registration Cranium logs the unresolvable key and sends nothing, rather 
+/// than emitting an id the host could not map back to an Action.
+/// 
+/// Register the whole catalogue of pickable actions once, at startup. Re-registering replaces the
+/// previous pairing (and logs if it displaced one, in either direction).
+/// 
+/// The acknowledgement (`ApiOutMsg::HostActionIdRegistered` or `HostActionIdRejected`) carries the
+/// `request_key` back, so a burst of registrations can be matched to replies.
+pub fn register_host_action_id<I: Into<NativeHostIdType>, S: Into<String>>(
+    action_key: S, 
+    host_id: I,
+    request_key: RequestKey,
+) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::RegisterHostActionId { 
+        action_key: action_key.into(), 
+        host_id: host_id.into(), 
+        request_key: request_key,
+    })
+}
+
+/// Withdraws a pairing declared by [`register_host_action_id`].
+/// 
+/// The reply's `was_registered` says whether the registry actually held that pairing, which is how a
+/// host can tell a successful withdrawal from a stale id or a mistyped key.
+pub fn unregister_host_action_id<I: Into<NativeHostIdType>, S: Into<String>>(
+    action_key: S,
+    host_id: I,
+    request_key: RequestKey,
+) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::UnregisterHostActionId {
+        action_key: action_key.into(),
+        host_id: host_id.into(),
+        request_key: request_key,
+    })
+}
+
+/// Declares several Action key pairings in one call. Answered with one reply per pair.
+pub fn register_host_action_batch<I: Into<NativeHostIdType> + Clone, S: AsRef<str>>(
+    items: &[(S, I)],
+    request_key: RequestKey,
+) -> (ApiStatus, u64) {
+    let pairs = items
+        .iter()
+        .map(|(action_key, host_id)| (action_key.as_ref().to_string(), host_id.clone().into()))
+        .collect();
+
+    let status = channels::send_inbound(ApiInMsg::RegisterHostActionIdBatch { pairs, request_key });
+
+    (status, accepted(status, items.len()))
+}
+
+/// Withdraws several Action key pairings in one call. Answered with one reply per pair.
+pub fn unregister_host_action_batch<I: Into<NativeHostIdType> + Clone, S: AsRef<str>>(
+    items: &[(S, I)],
+    request_key: RequestKey,
+) -> (ApiStatus, u64) {
+    let pairs = items
+        .iter()
+        .map(|(action_key, host_id)| (action_key.as_ref().to_string(), host_id.clone().into()))
+        .collect();
+
+    let status = channels::send_inbound(ApiInMsg::UnregisterHostActionIdBatch { pairs, request_key });
+
+    (status, accepted(status, items.len()))
+}
+
+/// Asks for everything currently in the Action ID registry.
+/// 
+/// Answered with `ApiOutMsg::HostActionIdsListed` (carrying the total) followed by that many
+/// `HostActionIdEntry` messages, so a host can size its array before the entries arrive.
+pub fn list_host_actions(request_key: RequestKey) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::ListHostActionIds { request_key })
+}
+
+pub fn request_decision<I: Into<NativeHostIdType>>(host_id: I, request_key: RequestKey) -> ApiStatus {
     // As a UX convenience, querying AIs is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
 
-    let ops = vec![
-        (request_key, host_id.into())
-    ];
-
-    let success = channels::IN_CHANNEL.get().map(|ch| {
-        ch.send(ApiInMsg::RequestDecision { targets: ops }).err()
+    channels::send_inbound(ApiInMsg::RequestDecision { 
+        targets: vec![(request_key, host_id.into())],
     })
-    .flatten()
-    .map(|e| {
-        #[cfg(feature = "logging")]
-        log::error!("Cranium channel send error: {}", e);
-        e
-    })
-    .is_none()
-    ;
-
-    success
 }
 
-fn request_spawn_logic<I: Into<NativeHostIdType>>(
-    host_id: I, 
-    components: cranium_ffi::FFIRawString,
-    request_key: RequestKey,
-) -> bool {
-    match unsafe { 
-        // SAFETY: Invariants must be upheld by the C API users.
-        //         See docs on core::ffi::CStr::from_ptr() for a full list.
-        components.try_ffi_read_unsafe() 
+/// Requests decisions for several AIs in one call.
+/// 
+/// Each target carries its own `request_key`, because that is what `ActionChosen`/`NoActionChosen`
+/// are correlated by. Replies arrive individually, exactly as they do for single requests.
+/// 
+/// Two requests for the same AI in the same tick are collapsed into one decision by the request
+/// queue, so the second key will not be answered - request once per AI per tick.
+pub fn request_decision_batch(
+    targets: &[(RequestKey, NativeHostIdType)],
+) -> (ApiStatus, u64) {
+    // As a UX convenience, querying AIs is treated as a heartbeat signal too.
+    SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
+
+    let status = channels::send_inbound(ApiInMsg::RequestDecision { 
+        targets: targets.to_vec(),
+    });
+
+    (status, accepted(status, targets.len()))
+}
+
+/// How many of `total` items the server took, given the status of the send that carried them.
+fn accepted(status: ApiStatus, total: usize) -> u64 {
+    match status.is_ok() {
+        true => total as u64,
+        false => 0,
+    }
+}
+
+/// Borrows a host-provided array for the duration of one call.
+/// 
+/// # Safety
+/// 
+/// `items` must be null, or point at `count` initialised, properly aligned values that stay valid and
+/// unmodified for the duration of the call. Cranium never takes ownership of the array, so the host
+/// remains responsible for freeing it - with its own allocator, which is the point of borrowing it.
+unsafe fn slice_from_raw<'a, T>(items: *const T, count: usize) -> Option<&'a [T]> {
+    if count == 0 {
+        // Deliberately not `from_raw_parts`: an empty batch may legitimately carry a null pointer.
+        return Some(&[]);
+    }
+
+    if items.is_null() {
+        return None;
+    }
+
+    // SAFETY: the caller's contract covers both the pointer and the length.
+    Some(unsafe { core::slice::from_raw_parts(items, count) })
+}
+
+/// Writes the accepted count if the host asked for it, and passes the status through.
+fn report(out_queued: *mut u64, status: ApiStatus, queued: u64) -> ApiStatus {
+    if !out_queued.is_null() {
+        // SAFETY: the caller promised a writable `u64` when it passed a non-null pointer.
+        unsafe { *out_queued = queued; }
+    }
+
+    status
+}
+
+/// Reads an Action key off the wire, or reports why it could not be read.
+fn ingest_action_key(raw: FFIRawString) -> Option<String> {
+    if raw.is_null() {
+        return None;
+    }
+
+    match unsafe {
+        // SAFETY: a non-null `FFIRawString` is a nul-terminated C string by contract - see the docs
+        // on core::ffi::CStr::from_ptr for the invariants the caller has to uphold.
+        raw.try_ffi_read_unsafe()
     } {
-        Ok(safe_components) => {
-            request_spawn(host_id, safe_components, request_key)
-        },
+        Ok(action_key) => Some(action_key.as_str().to_string()),
         Err(e) => {
             #[cfg(feature = "logging")]
-            log::error!("Error parsing Components spec {:?} for request_spawn_logic - {:?}",
-                components,
-                e
-            );
-            false
+            log::error!("Error parsing an Action key - {:?}", e);
+            let _ = e;
+            None
         }
     }
+}
+
+/// Reads a Components spec off the wire, or reports why it could not be read.
+fn ingest_components(raw: FFIRawString) -> Option<FFIIngestedString> {
+    if raw.is_null() {
+        return None;
+    }
+
+    match unsafe {
+        // SAFETY: see `ingest_action_key`.
+        raw.try_ffi_read_unsafe()
+    } {
+        Ok(components) => Some(components),
+        Err(e) => {
+            #[cfg(feature = "logging")]
+            log::error!("Error parsing a Components spec - {:?}", e);
+            let _ = e;
+            None
+        }
+    }
+}
+
+/// Returns the ABI version of this Cranium build.
+/// 
+/// A host should compare this against the value its own bindings were generated for, and refuse to 
+/// load the library if they disagree. That turns a whole class of subtle, silent misparsing - where 
+/// the two sides disagree about the layout of [`ApiOutMsg`] - into a clean startup failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_api_version() -> u32 {
+    cranium_ffi::CRANIUM_API_VERSION
+}
+
+/// Releases the payload behind `blob_id`, which came from an `ApiOutMsg::ActionChosen`.
+/// 
+/// This is the host's only obligation with respect to a context payload. Calling it twice, or for a
+/// handle that has already been swept, returns `false` and is harmless.
+/// 
+/// Slot indices ARE recycled - that is what keeps the store's memory proportional to peak concurrent
+/// payloads rather than to every allocation ever made. What makes a stale id safe is the generation
+/// tag packed above the slot index: every issuance advances it, so a handle minted for an earlier
+/// occupant of a recycled slot fails the identity check and reads as 'already released' instead of
+/// resolving to some other agent's context.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_blob_release(blob_id: u64) -> bool {
+    cranium_ffi::BlobStore::release(blob_id)
+}
+
+/// How many payloads Cranium is still holding. Diagnostics only.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_blob_live_count() -> u64 {
+    cranium_ffi::BlobStore::live_count() as u64
+}
+
+/// Reclaims payloads the host forgot to release, older than `max_age_seconds`.
+/// 
+/// The backstop for a leaked handle. Hosts may call this on a timer; a build that never does simply
+/// holds payloads until exit, which is a leak rather than a crash.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_blob_sweep(max_age_seconds: u64) -> u64 {
+    cranium_ffi::BlobStore::sweep(core::time::Duration::from_secs(max_age_seconds)) as u64
+}
+
+/// Bitmask of the context formats this build can produce: bit `N` is set when 
+/// `ContextFormat::from_tag(N)` is available.
+/// 
+/// Lets a host pick a format it can decode without first being told "no" by a negotiation round-trip,
+/// and is also reported in `ApiOutMsg::ContextFfiNegotiated` for hosts that prefer to read it there.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_context_formats_supported() -> u32 {
+    cranium_ffi::ContextFormat::supported_mask()
 }
 
 #[unsafe(no_mangle)]
@@ -399,8 +477,8 @@ pub extern "C" fn cranium_create_and_autorun() {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn cranium_shutdown() {
-    shutdown();
+pub extern "C" fn cranium_shutdown() -> ApiStatus {
+    shutdown()
 }
 
 #[unsafe(no_mangle)]
@@ -424,8 +502,23 @@ pub extern "C" fn cranium_try_get_message_with_default_timeout() -> cranium_ffi:
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn cranium_write_ping() -> bool {
+pub extern "C" fn cranium_write_ping() -> ApiStatus {
     write_ping()
+}
+
+/// Declares the host's preferred context format and mode; see [`write_context_ffi_preferences`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_write_context_ffi_preferences(format: u16, mode: u16) -> ApiStatus {
+    write_context_ffi_preferences(format, mode)
+}
+
+/// Asks for the Action ID registry's contents; see [`list_host_actions`].
+/// 
+/// Answered on the outbound channel with one `HostActionIdsListed` followed by that many
+/// `HostActionIdEntry` messages. Each entry's Action key is a payload handle the host releases.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_list_host_actions(request_key: RequestKey) -> ApiStatus {
+    list_host_actions(request_key)
 }
 
 
@@ -442,31 +535,194 @@ macro_rules! impl_ffi_methods_for_type {
         $spawn_batch_name:ident, 
         $despawn_batch_name:ident, 
         $decision_name:ident, 
+        $decision_batch_name:ident, 
+        $register_name:ident,
+        $unregister_name:ident,
+        $register_batch_name:ident,
+        $unregister_batch_name:ident,
         $ty:ty
     ) => {
+        /// Requests a spawn (or an update) of one host entity.
+        /// 
+        /// `components` is a nul-terminated JSON-ish Components spec; Cranium copies it during the
+        /// call, so the host may free it as soon as this returns.
         #[unsafe(no_mangle)]
-        pub extern "C" fn $spawn_name(host_id: $ty, components: cranium_ffi::FFIRawString, request_key: RequestKey) -> bool {
-            request_spawn_logic(host_id, components, request_key)
+        pub extern "C" fn $spawn_name(
+            host_id: $ty, 
+            components: FFIRawString, 
+            request_key: RequestKey
+        ) -> ApiStatus {
+            match ingest_components(components) {
+                Some(components) => request_spawn(host_id, components, request_key),
+                None => ApiStatus::InvalidArgument,
+            }
         }
         
         #[unsafe(no_mangle)]
-        pub extern "C" fn $despawn_name(host_id: $ty, request_key: RequestKey) -> bool {
+        pub extern "C" fn $despawn_name(host_id: $ty, request_key: RequestKey) -> ApiStatus {
             request_despawn(host_id, request_key)
         }
         
+        /// Requests spawns/updates for a batch of host entities.
+        /// 
+        /// `items` must point at `count` readable values; the array is borrowed for the duration of
+        /// the call and never freed by Cranium. `out_queued` may be null, or point at a `u64` that
+        /// receives how many items were accepted (see [`request_spawn_batch`]).
         #[unsafe(no_mangle)]
-        pub extern "C" fn $spawn_batch_name(batch: FFISpawnRequestBatch<$ty>, request_key: RequestKey) -> u64 {
-            request_spawn_batch(batch, request_key)
+        pub extern "C" fn $spawn_batch_name(
+            items: *const FFISpawnRequest<$ty>,
+            count: usize,
+            request_key: RequestKey,
+            out_queued: *mut u64,
+        ) -> ApiStatus {
+            let items = match unsafe { slice_from_raw(items, count) } {
+                Some(items) => items,
+                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+            };
+
+            // A batch stops at the first item that cannot be read, which is what makes the reported
+            // count double as the position of the offending item.
+            let mut parsed = Vec::new();
+
+            for item in items {
+                match ingest_components(item.components) {
+                    Some(components) => parsed.push((item.host_id.clone(), components)),
+                    None => break,
+                }
+            }
+
+            let (status, _) = request_spawn_batch(&parsed, request_key);
+
+            report(out_queued, status, accepted(status, parsed.len()))
         }
 
+        /// Requests despawns for a batch of host entities; see the spawn variant for the contract.
         #[unsafe(no_mangle)]
-        pub extern "C" fn $despawn_batch_name(batch: FFIDespawnRequestBatch<$ty>, request_key: RequestKey) -> u64 {
-            request_despawn_batch(batch, request_key)
+        pub extern "C" fn $despawn_batch_name(
+            items: *const $ty,
+            count: usize,
+            request_key: RequestKey,
+            out_queued: *mut u64,
+        ) -> ApiStatus {
+            let items = match unsafe { slice_from_raw(items, count) } {
+                Some(items) => items,
+                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+            };
+
+            let (status, queued) = request_despawn_batch(items, request_key);
+
+            report(out_queued, status, queued)
         }
         
         #[unsafe(no_mangle)]
-        pub extern "C" fn $decision_name(host_id: $ty, request_key: RequestKey) -> bool {
+        pub extern "C" fn $decision_name(host_id: $ty, request_key: RequestKey) -> ApiStatus {
             request_decision(host_id, request_key)
+        }
+
+        /// Requests decisions for several AIs in one call.
+        /// 
+        /// `items` must point at `count` readable values; the array is borrowed and never freed by
+        /// Cranium. Each item carries its own `request_key`, which is what the reply is matched by.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $decision_batch_name(
+            items: *const FFIDecisionRequest<$ty>,
+            count: usize,
+            out_queued: *mut u64,
+        ) -> ApiStatus {
+            let items = match unsafe { slice_from_raw(items, count) } {
+                Some(items) => items,
+                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+            };
+
+            let targets: Vec<(RequestKey, NativeHostIdType)> = items
+                .iter()
+                .map(|item| (item.request_key, item.host_id.clone().into()))
+                .collect();
+
+            let (status, queued) = request_decision_batch(&targets);
+
+            report(out_queued, status, queued)
+        }
+
+        /// Declares this host's identifier for one of Cranium's Action keys; see
+        /// [`register_host_action_id`].
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $register_name(
+            action_key: FFIRawString,
+            host_id: $ty,
+            request_key: RequestKey,
+        ) -> ApiStatus {
+            match ingest_action_key(action_key) {
+                Some(action_key) => register_host_action_id(action_key, host_id, request_key),
+                None => ApiStatus::InvalidArgument,
+            }
+        }
+
+        /// Withdraws a pairing declared by the matching register call.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $unregister_name(
+            action_key: FFIRawString,
+            host_id: $ty,
+            request_key: RequestKey,
+        ) -> ApiStatus {
+            match ingest_action_key(action_key) {
+                Some(action_key) => unregister_host_action_id(action_key, host_id, request_key),
+                None => ApiStatus::InvalidArgument,
+            }
+        }
+
+        /// Declares several Action key pairings in one call; answered with one reply per pair.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $register_batch_name(
+            items: *const FFIActionIdPair<$ty>,
+            count: usize,
+            request_key: RequestKey,
+            out_queued: *mut u64,
+        ) -> ApiStatus {
+            let items = match unsafe { slice_from_raw(items, count) } {
+                Some(items) => items,
+                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+            };
+
+            let mut parsed = Vec::new();
+
+            for item in items {
+                match ingest_action_key(item.action_key) {
+                    Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+                    None => break,
+                }
+            }
+
+            let (status, _) = register_host_action_batch(&parsed, request_key);
+
+            report(out_queued, status, accepted(status, parsed.len()))
+        }
+
+        /// Withdraws several Action key pairings in one call; answered with one reply per pair.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $unregister_batch_name(
+            items: *const FFIActionIdPair<$ty>,
+            count: usize,
+            request_key: RequestKey,
+            out_queued: *mut u64,
+        ) -> ApiStatus {
+            let items = match unsafe { slice_from_raw(items, count) } {
+                Some(items) => items,
+                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+            };
+
+            let mut parsed = Vec::new();
+
+            for item in items {
+                match ingest_action_key(item.action_key) {
+                    Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+                    None => break,
+                }
+            }
+
+            let (status, _) = unregister_host_action_batch(&parsed, request_key);
+
+            report(out_queued, status, accepted(status, parsed.len()))
         }
     };
 }
@@ -477,6 +733,11 @@ impl_ffi_methods_for_type!(
     cranium_request_spawn_batch_u64, 
     cranium_request_despawn_batch_u64, 
     cranium_request_decision_u64, 
+    cranium_request_decision_batch_u64, 
+    cranium_register_host_action_u64,
+    cranium_unregister_host_action_u64,
+    cranium_register_host_action_batch_u64,
+    cranium_unregister_host_action_batch_u64,
     u64
 );
 
@@ -486,6 +747,11 @@ impl_ffi_methods_for_type!(
     cranium_request_spawn_batch_u32, 
     cranium_request_despawn_batch_u32, 
     cranium_request_decision_u32, 
+    cranium_request_decision_batch_u32, 
+    cranium_register_host_action_u32,
+    cranium_unregister_host_action_u32,
+    cranium_register_host_action_batch_u32,
+    cranium_unregister_host_action_batch_u32,
     u32
 );
 
@@ -495,6 +761,11 @@ impl_ffi_methods_for_type!(
     cranium_request_spawn_batch_i64, 
     cranium_request_despawn_batch_i64, 
     cranium_request_decision_i64, 
+    cranium_request_decision_batch_i64, 
+    cranium_register_host_action_i64,
+    cranium_unregister_host_action_i64,
+    cranium_register_host_action_batch_i64,
+    cranium_unregister_host_action_batch_i64,
     i64
 );
 
@@ -504,5 +775,10 @@ impl_ffi_methods_for_type!(
     cranium_request_spawn_batch_i32, 
     cranium_request_despawn_batch_i32, 
     cranium_request_decision_i32, 
+    cranium_request_decision_batch_i32, 
+    cranium_register_host_action_i32,
+    cranium_unregister_host_action_i32,
+    cranium_register_host_action_batch_i32,
+    cranium_unregister_host_action_batch_i32,
     i32
 );

@@ -9,7 +9,9 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::prelude::*;
 use bevy::platform::prelude::{String, ToOwned};
 use bevy::platform::sync::Arc;
-use crate::types::{self, ActionContext, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
+use crate::reinit::world_structure_changed;
+use crate::schedule;
+use crate::types::{self, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
 use crate::identifiers::ContextFetcherIdentifier;
 
 
@@ -26,7 +28,7 @@ use crate::identifiers::ContextFetcherIdentifier;
 /// 
 /// Note that ContextFetchers are Plain Old (Read-Only!) Systems, so you can use `Queries`, 
 /// `Resources` and all the other Bevy goodness to write your ContextFetcher logic - but you 
-/// must also include these inputs as a parameter.
+/// must ALSO include these inputs as a parameter.
 /// 
 /// The point of those inputs is to let the World inject metadata about the AI query 
 /// into your ContextFetchers so that you can use them in your own logic. 
@@ -39,7 +41,7 @@ pub type ContextFetcherInputs = bevy::prelude::In<(
 )>;
 
 /// Convenience type-alias for the output type required from a ContextFetcher System. 
-pub type ContextFetcherOutputs = crate::types::CraniumList<ActionContext>;
+pub type ContextFetcherOutputs = crate::types::ActionContextList;
 
 /// A specialization of Bevy's `System` trait (or more precisely, `ReadOnlySystem`) 
 /// that can be used as a Cranium ContextFetcher.
@@ -90,7 +92,7 @@ pub struct ContextFetcherKeyToSystemMap {
     pub mapping: CraniumKvMap<
         types::ContextFetcherKey, 
         Arc<CraniumRwLock<dyn ContextFetcherSystem>>
-    >
+    >,
 }
 
 
@@ -164,71 +166,17 @@ impl AcceptsContextFetcherRegistrations for World {
     }
 }
 
-#[derive(Resource, Debug)]
-pub struct ShouldReinitCfQueries(bool);
-
-impl ShouldReinitCfQueries {
-    pub fn get(&self) -> bool {
-        self.0
-    }
-
-    pub fn set(&mut self, val: bool) {
-        self.0 = val;
-    }
-}
-
-impl Default for ShouldReinitCfQueries {
-    fn default() -> Self {
-        Self(true)
-    }
-}
-
 pub fn reinit_cf_queries(world: &mut World) {
-    let world_cell = world.as_unsafe_world_cell();
+    // Clone handles out so no borrow of world-held resources is live during init.
+    let cfs: Vec<_> = world
+        .resource::<crate::context_fetchers::ContextFetcherKeyToSystemMap>()
+        .mapping
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+    ;
 
-    // SAFETY: This is an Exclusive System, so we are the only one with World access.
-    //         We only really need this to bypass a silly borrow-check on the reference.
-    let should_reinit_res = unsafe {
-        world_cell.get_resource::<ShouldReinitCfQueries>()
-    };
-
-    let should_reinit = match should_reinit_res {
-        None => true, 
-        Some(reinit_mark) => reinit_mark.get()
-    };
-
-    if !should_reinit { 
-        return 
-    };
-
-    // SAFETY: This is an Exclusive System, so we are the only one with World access, 
-    //         and we are the only ones with a lock on the initialized System.
-    //         We only really need this to bypass a silly borrow-check on the reference.
-    let registry = unsafe { 
-        world_cell.get_resource_mut::<ContextFetcherKeyToSystemMap>() 
-    };
-
-    let mut registry = match registry {
-        None => return,
-        Some(r) => r,
-    };
-
-    registry.mapping.iter_mut().for_each(|(_key, system_lock)| {
-        let write_state = system_lock.write();
-        {
-            match write_state {
-                Ok(mut system) => {
-                    // SAFETY: This is an Exclusive System, so we are the only one with World access, 
-                    //         and we are the only ones with a lock on the initialized System.
-                    //         We only really need this to bypass a silly borrow-check on &muts.
-                    #[cfg(feature = "logging")]
-                    bevy::log::debug!("reinit_consideration_queries: Reinitializing System {:?}", _key);
-                    system.initialize(unsafe { world_cell.world_mut() });
-                },
-                Err(e) => panic!("{:?}", e)
-            }
-        }
-    });
+    crate::reinit::initialize_registered_systems(world, "CF", cfs);
 }
 
 pub struct ContextFetcherPlugin;
@@ -236,12 +184,14 @@ pub struct ContextFetcherPlugin;
 impl Plugin for ContextFetcherPlugin {
     fn build(&self, app: &mut App) {
         app
-            // Technically unnecessary, but will give users saner error messages if we pre-initialize:
-            .init_resource::<ShouldReinitCfQueries>()
             .init_resource::<ContextFetcherKeyToSystemMap>()
-            .add_systems(Startup, reinit_cf_queries)
-            .add_systems(FixedFirst, reinit_cf_queries)
-            .add_observer(crate::decision_loop::disable_cf_reinit)
+            .add_systems(Startup, reinit_cf_queries.in_set(schedule::CraniumSet::AiInit))
+            .add_systems(
+                FixedUpdate, 
+                reinit_cf_queries
+                            .in_set(schedule::CraniumSet::Preflights)
+                            .run_if(world_structure_changed)
+            )
         ;
     }
 }
