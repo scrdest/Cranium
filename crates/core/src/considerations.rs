@@ -19,6 +19,129 @@ use crate::identifiers::{ConsiderationIdentifier, CurveIdentifier};
 #[cfg(any(feature = "actionset_loader"))]
 use serde::{Serialize, Deserialize};
 
+/// A value an Action can pass to one of its Considerations.
+/// 
+/// Deliberately a small, closed set rather than a reflection map: these are authored by hand
+/// in ActionSet files, so every variant has to be expressible as a bare JSON literal, and a
+/// Consideration reading one has to know what it is asking for.
+/// 
+/// Untagged on the wire, so a parameter reads as `"weight": 2.5` rather than
+/// `"weight": {"Float": 2.5}`. Declaration order carries meaning: a bare `3` matches `Int`
+/// before `Float` is tried, which is what keeps an authored tick count an integer.
+#[derive(Clone, Debug, PartialEq, Reflect)]
+#[cfg_attr(any(feature = "actionset_loader"), derive(Serialize, Deserialize))]
+#[cfg_attr(any(feature = "actionset_loader"), serde(untagged))]
+pub enum ParamValue {
+    /// A whole number: a tick count, a repeat limit, a threshold.
+    Int(i64),
+
+    /// A number with a fraction: a margin, a multiplier, a weight.
+    Float(f32),
+
+    /// A flag.
+    Bool(bool),
+
+    /// Free text: a curve key, a tag, an identifier the pack owns.
+    Text(String),
+}
+
+impl ParamValue {
+    /// The value as a score, if it is numeric.
+    /// 
+    /// This is the accessor most Considerations want, and it is deliberately lossy in one
+    /// direction only: a window authored as `2` reads the same as one authored as `2.0`.
+    pub fn as_score(&self) -> Option<types::ActionScore> {
+        match self {
+            Self::Float(value) => Some(*value),
+            Self::Int(value) => Some(*value as types::ActionScore),
+            Self::Bool(_) | Self::Text(_) => None,
+        }
+    }
+
+    /// The value as an integer, if it is one and fits.
+    pub fn as_int(&self) -> Option<i64> {
+        match self {
+            Self::Int(value) => Some(*value),
+            Self::Float(value) if value.fract() == 0.0 => Some(*value as i64),
+            Self::Float(_) | Self::Bool(_) | Self::Text(_) => None,
+        }
+    }
+
+    /// The value as a flag, if it is one.
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(value) => Some(*value),
+            Self::Int(_) | Self::Float(_) | Self::Text(_) => None,
+        }
+    }
+
+    /// The value as text, if it is text.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(value) => Some(value.as_str()),
+            Self::Int(_) | Self::Float(_) | Self::Bool(_) => None,
+        }
+    }
+}
+
+impl From<i64> for ParamValue {
+    fn from(value: i64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<f32> for ParamValue {
+    fn from(value: f32) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl From<bool> for ParamValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<&str> for ParamValue {
+    fn from(value: &str) -> Self {
+        Self::Text(String::from(value))
+    }
+}
+
+impl From<String> for ParamValue {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+/// Parameters an Action attached to one of its Considerations, keyed by name.
+/// 
+/// Held behind a refcounted pointer because this is passed by value into every Consideration
+/// invocation: a clone is a refcount bump rather than a map copy.
+pub type ConsiderationParams = crate::thread_safe_wrapper::ThreadSafeRef<
+    crate::types::CraniumKvMap<String, ParamValue>
+>;
+
+/// Serde bridge for [`ConsiderationParams`], so ActionSets author a plain map.
+#[cfg(any(feature = "actionset_loader"))]
+mod params_serde {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(
+        params: &ConsiderationParams,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        (**params).serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ConsiderationParams, D::Error> {
+        let map = crate::types::CraniumKvMap::<String, ParamValue>::deserialize(deserializer)?;
+
+        Ok(ConsiderationParams::new(map))
+    }
+}
 #[derive(Clone, Debug, Reflect)]
 #[cfg_attr(feature = "actionset_loader", derive(Serialize, Deserialize))]
 pub struct ConsiderationData {
@@ -30,6 +153,10 @@ pub struct ConsiderationData {
 
     pub min: types::ActionScore,
     pub max: types::ActionScore,
+
+    /// Parameters this Action passes to the Consideration, keyed by name.
+    #[cfg_attr(any(feature = "actionset_loader"), serde(default, with = "params_serde"))]
+    pub params: ConsiderationParams,
 }
 
 impl ConsiderationData {
@@ -44,7 +171,27 @@ impl ConsiderationData {
             curve_name: curve_name.into(),
             min: min, 
             max: max, 
+            params: ConsiderationParams::default(),
         }
+    }
+}
+
+impl ConsiderationData {
+    /// Attaches one authored parameter.
+    /// 
+    /// Parameters are addressed by name so an ActionSet can tune a stock Consideration
+    /// without the library knowing what that Consideration reads.
+    pub fn with_param<KS: Into<String>, PV: Into<ParamValue>>(mut self, key: KS, value: PV) -> Self {
+        let mut params =
+            crate::types::CraniumKvMap::<String, ParamValue>::default();
+
+        for (name, existing) in self.params.iter() {
+            params.insert(name.clone(), existing.clone());
+        }
+
+        params.insert(key.into(), value.into());
+        self.params = ConsiderationParams::new(params);
+        self
     }
 }
 
@@ -57,6 +204,9 @@ impl ConsiderationData {
 /// - Requesting AI - as Entity
 /// - Requesting AI's Pawn (controlled Entity) - as Entity
 /// - The full Context this Consideration is scoring
+/// - The ActionTemplate being scored, so a Consideration can tell which Action it is
+///   scoring; its `id` is the stable handle across packs and saves
+/// - The parameters this Action attached to this Consideration in its ActionSet
 /// 
 /// Changes to this interface will be considered semver-breaking once the core lib stabilizes.
 /// 
@@ -73,6 +223,8 @@ pub type ConsiderationInputs = bevy::prelude::In<(
     AiEntity, 
     PawnEntityRef,
     ActionContextRef, 
+    crate::types::ActionTemplateRef,
+    ConsiderationParams,
 )>;
 
 /// Convenience type-alias for the output type a Consideration must return.
@@ -206,6 +358,24 @@ impl AcceptsConsiderationRegistrations for World {
     ) -> &mut Self {
         let system = F::into_system(consideration);
         let system_key = ConsiderationIdentifier::from(key);
+        // Registration is adjudicated before the insert: the tier each key claims decides whether
+        // this one may take it, so the loser is named in the log rather than silently ejecting.
+        let (allowed, tier, existing) = crate::identifiers::adjudicate_key_claim(
+            self,
+            crate::identifiers::RegistryKind::Considerations,
+            system_key.as_str(),
+        );
+
+        if !allowed {
+            #[cfg(feature = "logging")]
+            bevy::log::warn!(
+                "Rejected registration for key {:?}: {:?} is outranked by {:?}.",
+                system_key, tier, existing
+            );
+
+            return self;
+        }
+
         let mut system_registry = self.get_resource_or_init::<ConsiderationKeyToSystemMap>();
         let old = system_registry.mapping.insert(
             system_key.to_owned(), 

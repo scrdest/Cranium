@@ -1066,6 +1066,24 @@ impl AcceptsCurveRegistrations for bevy::prelude::World {
             return self;
         }
 
+        // Registration is adjudicated before the insert: the tier each key claims decides whether
+        // this one may take it, so the loser is named in the log rather than silently ejecting.
+        let (allowed, tier, existing) = crate::identifiers::adjudicate_key_claim(
+            self,
+            crate::identifiers::RegistryKind::Curves,
+            str_key.as_str(),
+        );
+
+        if !allowed {
+            #[cfg(feature = "logging")]
+            bevy::log::warn!(
+                "Rejected registration for key {:?}: {:?} is outranked by {:?}.",
+                str_key, tier, existing
+            );
+
+            return self;
+        }
+
         let mut registry = self.get_resource_or_init::<UtilityCurveRegistry>();
         let curve_key = crate::types::UtilityCurveKey::from(str_key);
         

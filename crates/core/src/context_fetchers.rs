@@ -144,6 +144,24 @@ impl AcceptsContextFetcherRegistrations for World {
     ) -> &mut Self {
         let system = F::into_system(context_fetcher);
         let system_key = ContextFetcherIdentifier::from(key);
+        // Registration is adjudicated before the insert: the tier each key claims decides whether
+        // this one may take it, so the loser is named in the log rather than silently ejecting.
+        let (allowed, tier, existing) = crate::identifiers::adjudicate_key_claim(
+            self,
+            crate::identifiers::RegistryKind::ContextFetchers,
+            system_key.as_str(),
+        );
+
+        if !allowed {
+            #[cfg(feature = "logging")]
+            bevy::log::warn!(
+                "Rejected registration for key {:?}: {:?} is outranked by {:?}.",
+                system_key, tier, existing
+            );
+
+            return self;
+        }
+
         let mut system_registry = self.get_resource_or_init::<ContextFetcherKeyToSystemMap>();            
         
         let old = system_registry.mapping.insert(

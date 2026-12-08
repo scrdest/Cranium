@@ -659,6 +659,8 @@ fn run_decision_for_request(
                                             audience.entity(),
                                             maybe_pawn.clone().map(|p| p.to_entity()).flatten(),
                                             ctx_ref.clone(),
+                                            action_template.clone(),
+                                            cons.params.clone(),
                                         ),
                                         world_ref,
                                     )
@@ -926,6 +928,7 @@ fn run_decision_for_request(
             let payload = AiActionPickedPayload {
                 action_key: best_template.action_key.to_owned(),
                 action_name: best_template.name.to_owned(),
+                action_id: best_template.id.to_owned(),
                 action_context: best_context.to_owned(),
                 action_score: best_score,
                 request_key: event.request_key,

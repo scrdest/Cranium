@@ -251,7 +251,7 @@ fn target_context_fetcher(
 fn distance_consideration(
     inputs: ConsiderationInputs,
 ) -> ConsiderationOutputs {
-    let (_ai, _pawn, ctx) = inputs.0;
+    let (_ai, _pawn, ctx, _action, _params) = inputs.0;
 
     // Returning None disqualifies this candidate, which is *not* the same as scoring it zero.
     ctx.map.get::<F32Marker>("distance".into()).copied()

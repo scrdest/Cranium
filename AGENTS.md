@@ -418,6 +418,58 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
 - **Bevy version-matrix management** (long term, no decision yet). A Bevy bump currently means
   editing seven manifests and forking a maintenance branch. §11 lists the options that would
   collapse that to a single manifest, and the one that looks attractive but is not viable.
+- **Content identity: `pack:action` ids** (implemented). `ActionTemplate` carries an `ActionId`;
+  `name` stays prose and `action_key` keeps naming the Rust handler, unscoped on purpose because
+  it names code rather than content. Authored ids are validated on parse, and content that
+  predates them derives one from its name in the raw bridge, so existing ActionSets load
+  unchanged and land in `Unscoped`. The picked payload carries the id; `AiActionDispatchToUserCode`
+  and the tracker's stored `Action` do not yet.
+- **Registration tiers, inferred from the key shape** (implemented). Every registration is
+  adjudicated against a `KeyClaims` ledger before it inserts, so the loser is named in the log
+  instead of silently ejecting the winner. `pack:thing` claims `Pack` at a defaulted priority and
+  a bare key claims `Unscoped`; `Builtin` is only ever claimed explicitly. Priority decides
+  between Packs, equal priorities break lexically by Pack id so the winner does not depend on
+  registration order, and two `Unscoped` claims stay last-write-wins. Curves keep their
+  reserved-builtin early return ahead of the ledger.
+- **Authoring pipeline: validate, version, manifest** (decided, unbuilt). Load is parse-only
+  today - one error per file, first failure wins, a bad pack half-applies - and registration is
+  last-write-wins across async loads, so two mods defining one key resolve nondeterministically.
+  Intended shape: a validator emitting aggregated diagnostics with "did you mean" against the
+  live registries; asset migration at the untyped (`Value`) layer rather than after typed parse,
+  which is the same additive-only trap this file records for saves; `schemars` schemas generated
+  from the raw types behind a regenerate-and-diff CI job; and an
+  `ActionSetManifest { id, version, content_hash }` emitted on apply for save pinning.
+- **Hysteresis and perseveration as stock considerations** (decided, unbuilt). The substrate is
+  an `ActionHistory` component on the AI entity: a bounded ring of
+  `{ ActionId, ContextFingerprint, tick, outcome }`. It is ephemeral - cleared on promotion and
+  on load, so a reloaded AI has no incumbent and earns no unearned boost - and publicly
+  push-able, so a host that owns dispatch stays the single writer. Two stock considerations read
+  it: `IncumbentAffinity` (1.0 on a context match, `1 - margin` otherwise) for thrash, and
+  `RecencyPenalty` (0.0 on a recent failure of the same Action) for perseveration. Both
+  **attenuate inside the fold and never touch `priority`**: priority is a static field on an
+  `Arc`-shared template, so a boost is per-template rather than per-AI and is applied after the
+  intra-template context pruner (`decision_loop.rs:823` vs `:855`). Windows count Cranium ticks
+  (speed-invariant: host speed changes ticks per second, not tick length), and both predicates
+  key on the full Action identity - `ActionId` + context - never on the template.
+  Implemented in `hysteresis.rs`: the `ActionHistory` component plus `incumbent_affinity` and
+  `recency_penalty`, registered by `HysteresisPlugin` and windowed in Cranium ticks by
+  `HysteresisClock`. The buffer keeps the Context itself rather than a digest, because a
+  `ReflectMap` offers no guaranteed value hash and a key-only hash would conflate two targets
+  of the same Action - which is exactly the case hysteresis exists to tell apart.
+- **Consideration parameters and action identity** (implemented). `ConsiderationData` carries
+  `params`, a named `f32` map authored per Action/Consideration pair and handed to the system
+  behind a refcounted pointer, so passing it costs a refcount bump rather than a map copy.
+  `ConsiderationInputs` is now
+  `(AiEntity, PawnEntityRef, ActionContextRef, ActionTemplateRef, ConsiderationParams)`, so a
+  Consideration can tell which Action it is scoring and read what that Action told it to read.
+  This breaks every existing Consideration signature - deliberate, and affordable only while
+  the interface is still pre-1.0.- **No set-level `common_considerations`** (rejected on purpose, do not re-propose).
+  Considerations are authored cheap-to-expensive because the gauntlet breaks on the first
+  failing check, so position is a cost model; a set-level list can only prepend (every action
+  pays the kit before its own gates) or append (the kit hides behind them), and some actions
+  legitimately carry none of it. The real cost of an omitted kit is `consideration_adjustment`,
+  which is count-dependent: that belongs to the validator as a diagnostic, not to the engine.
+  The natural position for it is last - a ring scan is the cheapest check in the list.
 - **C headers for the DLL surface.** `exports/` is empty and CI generates nothing, so a C host
   currently hand-declares the entry points (`examples/ai_server/ai_server.rs` shows the shape).
   cbindgen fits the plain `#[unsafe(no_mangle)] extern "C"` style better than safer-ffi's generator,
@@ -431,8 +483,10 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
 - Parallelism and allocation trimming: replace `.clone()`/`.to_owned()` with registry lookups;
   consider `Smallvec` and `triomphe::Arc`.
 - OnceCell the non-const curves; a Godot integration crate; a "playable" demo.
-- Re-enable the Senses system(s) — called out in the 0.3.0 release notes as the next big
-  backend feature.
+- **Re-enable the Senses system(s)** - called out in the 0.3.0 release notes as the next big
+  backend feature, and now committed work. Design constraint: perception feeds *facts and
+  candidate sourcing* for the host's own advertisement policy (which SmartObjects an AI sees);
+  it does not impose a fixed sensory model, and it does not decide which Actions are available.
 
 ---
 

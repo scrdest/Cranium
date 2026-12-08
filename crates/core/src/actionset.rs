@@ -64,10 +64,22 @@ impl ActionSet {
 }
 
 impl From<ActionSetRaw> for ActionSet {
+    /// Promotes the serialized form into runtime state, filling in any id the content omitted.
+    /// 
+    /// This is the only place the two representations meet, which makes it the only place a
+    /// missing id can be repaired before anything downstream resolves one.
     fn from(value: ActionSetRaw) -> Self {
         Self {
             name: value.name,
-            actions: value.actions.into_iter().map(|act| ThreadSafeRef::new_from_ref(act.into())).collect()
+            actions: value
+                .actions
+                .into_iter()
+                .map(|mut act| {
+                    act.ensure_id();
+
+                    ThreadSafeRef::new_from_ref(act.into())
+                })
+                .collect(),
         }
     }
 }

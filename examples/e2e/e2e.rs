@@ -330,7 +330,7 @@ fn example_consideration_three(
     qry: Query<&Position2d>
 ) -> ConsiderationOutputs {
     
-    let (ai, maybe_pawn, ctx) = inputs.0;
+    let (ai, maybe_pawn, ctx, _action, _params) = inputs.0;
 
     let targ: Option<Entity> = ctx.map.get::<EntityMarker>("targ".into()).cloned();
 

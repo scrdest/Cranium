@@ -70,6 +70,19 @@ fn run_context_fetcher(world: &World, ai: Entity) -> usize {
         .len()
 }
 
+/// A stand-in ActionTemplate, since the inputs tuple carries one.
+fn test_template() -> cranium_core::types::ActionTemplateRef {
+    cranium_core::types::ActionTemplateRef::new(cranium_core::actions::ActionTemplate::new(
+        "test_action",
+        "test::marker_contexts",
+        Vec::new(),
+        1.0,
+        "test_handler",
+        None,
+        None,
+    ))
+}
+
 /// Runs the single registered Consideration and reports the score it produced.
 fn run_consideration(world: &World, ai: Entity) -> Option<ActionScore> {
     let system = {
@@ -82,7 +95,7 @@ fn run_consideration(world: &World, ai: Entity) -> Option<ActionScore> {
     let mut guard = system.write().expect("Consideration lock");
 
     guard
-        .run_readonly((ai, None, empty_context()), world)
+        .run_readonly((ai, None, empty_context(), test_template(), Default::default()), world)
         .expect("the Consideration should run against an initialized World")
 }
 

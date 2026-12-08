@@ -28,6 +28,13 @@ pub struct AiActionPickedPayload {
     /// to change for technical purposes.
     pub action_name: String,
 
+    /// Pack-qualified identity of the Action that was picked.
+    /// 
+    /// This is the handle for matching a decision against anything that cites an Action by
+    /// content - a running Activity, a Want, a contract - where `action_name` is prose and
+    /// `action_key` names the handler.
+    pub action_id: crate::identifiers::ActionId,
+
     /// The Context of the Action, i.e. the static input(s) we scored against.
     pub action_context: crate::types::ActionContextRef,
 
@@ -71,6 +78,7 @@ impl AiActionPickedEvent {
         ai_owner: Entity,
         action_key: crate::types::ActionKey,
         action_name: String,
+        action_id: crate::identifiers::ActionId,
         action_context: ActionContextRef,
         action_score: crate::types::ActionScore,
         request_key: Option<RequestKey>,
@@ -90,6 +98,7 @@ impl AiActionPickedEvent {
         let payload = AiActionPickedPayload {
             action_key: action_key,
             action_name: action_name,
+            action_id: action_id,
             action_context: wrapped_ctx,
             action_score: action_score,
             request_key: request_key,
@@ -127,6 +136,7 @@ impl AiActionPickedMessage {
         ai_owner: Entity,
         action_key: crate::types::ActionKey,
         action_name: String,
+        action_id: crate::identifiers::ActionId,
         action_context: ActionContextRef,
         action_score: crate::types::ActionScore,
         request_key: Option<RequestKey>,
@@ -146,6 +156,7 @@ impl AiActionPickedMessage {
         let payload = AiActionPickedPayload {
             action_key: action_key,
             action_name: action_name,
+            action_id: action_id,
             action_context: wrapped_ctx,
             action_score: action_score,
             request_key: request_key,
@@ -564,6 +575,7 @@ mod tests {
             entity: entity.into(),
             payload: AiActionPickedPayload { 
                 action_name: "TestAction".into(),
+                action_id: crate::identifiers::ActionId::from_name("TestAction"),
                 action_key: "TestActionEvent".into(),
                 action_context: ctx2,
                 action_score: 1.,

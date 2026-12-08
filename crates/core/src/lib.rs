@@ -25,6 +25,7 @@ pub mod decision_loop;
 pub mod errors;
 pub mod entity_identifier;
 pub mod events;
+pub mod hysteresis;
 pub mod identifiers;
 pub mod lods;
 // pub mod memories;
