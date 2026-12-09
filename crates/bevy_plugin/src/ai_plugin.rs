@@ -237,6 +237,7 @@ impl Plugin for CraniumPlugin {
         // ActionSets are validated where they arrive, and only committed when they pass.
         #[cfg(feature = "include_actionset_loader")]
         app.init_resource::<cranium_core::validation_assets::ValidationReports>()
+            .init_resource::<cranium_core::manifest::ActionSetManifest>()
             .add_systems(
                 Update,
                 cranium_core::validation_assets::validate_loaded_action_sets,

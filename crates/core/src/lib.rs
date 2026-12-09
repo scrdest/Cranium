@@ -14,6 +14,7 @@ pub use bevy;
 pub mod ai;
 pub mod actions;
 pub mod actionset;
+pub mod manifest;
 pub mod action_runtime;
 pub mod action_state;
 pub mod considerations;

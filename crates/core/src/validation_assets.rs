@@ -24,6 +24,7 @@ use crate::identifiers::{
     ConsiderationIdentifier, ContextFetcherIdentifier, CurveIdentifier,
 };
 use crate::smart_object::ActionSetStore;
+use crate::manifest::{manifest_entry_for, ActionSetManifest};
 use crate::types::CraniumKvMap;
 use crate::validation::
     {validate_action_set, validate_claims, ClaimKind, ClaimLedger, ValidationContext, ValidationReport};
@@ -157,6 +158,7 @@ pub fn validate_loaded_action_sets(
     assets: Res<Assets<ActionSet>>,
     mut store: ResMut<ActionSetStore>,
     mut reports: ResMut<ValidationReports>,
+    mut manifest: ResMut<ActionSetManifest>,
     fetchers: Res<ContextFetcherKeyToSystemMap>,
     considerations: Res<ConsiderationKeyToSystemMap>,
     curves: Option<Res<UtilityCurveRegistry>>,
@@ -198,6 +200,10 @@ pub fn validate_loaded_action_sets(
                         }
 
                         store.map_by_name.insert(name.clone(), set.clone());
+
+                        // Pinned from what passed, not from what arrived: a rejected reload leaves
+                        // the identity of the content that is actually running untouched.
+                        manifest.set(manifest_entry_for(set));
                     } 
                     else if let Some(committed) = store.map_by_name.get(&name) {
                         // The rejected version must not release keys the committed one still owns.
@@ -222,6 +228,7 @@ pub fn validate_loaded_action_sets(
             AssetEvent::Removed { id } => {
                 if let Some(name) = reports.handles.remove(id) {
                     store.map_by_name.remove(&name);
+                    manifest.remove(&name);
                     reports.ledger.release(&name);
                     reports.by_name.remove(&name);
                     changed = true;

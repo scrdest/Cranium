@@ -9,6 +9,15 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::prelude::*;
 use crate::{actions::ActionTemplate, types::ThreadSafeRef};
 
+/// The content revision assumed when a set does not declare one.
+pub const DEFAULT_ACTION_SET_VERSION: u32 = 1;
+
+/// Serde default for the raw version field: content authored before the field existed is
+/// revision 1.
+pub fn default_action_set_version() -> u32 {
+    DEFAULT_ACTION_SET_VERSION
+}
+
 #[cfg(feature = "actionset_loader")]
 use serde::{Serialize, Deserialize};
 
@@ -31,6 +40,14 @@ use serde::{Serialize, Deserialize};
 )]
 pub struct ActionSetRaw {
     name: String,
+
+    /// Content revision, declared by the pack.
+    ///
+    /// Absent means [`DEFAULT_ACTION_SET_VERSION`], so an ActionSet authored before the field
+    /// existed still loads - and is still pinned, at revision 1.
+    #[cfg_attr(any(feature = "actionset_loader"), serde(default = "default_action_set_version"))]
+    version: u32,
+
     actions: crate::types::CraniumList<ActionTemplate>,
 }
 
@@ -42,6 +59,10 @@ pub struct ActionSetRaw {
 )]
 pub struct ActionSet {
     pub name: String,
+
+    /// Content revision, as declared by the pack that authored it.
+    pub version: u32,
+
     pub actions: crate::types::CraniumList<ThreadSafeRef<ActionTemplate>>,
 }
 
@@ -50,6 +71,7 @@ impl ActionSet {
     pub fn new<IS: Into<String>>(name: IS, actions: crate::types::CraniumList<ThreadSafeRef<ActionTemplate>>) -> Self {
         Self {
             name: name.into(),
+            version: DEFAULT_ACTION_SET_VERSION,
             actions: actions,
         }
     }
@@ -59,6 +81,7 @@ impl ActionSet {
         // Deliberately the same path as deserialization: provenance has one home.
         Self::from(ActionSetRaw {
             name: name.into(),
+            version: DEFAULT_ACTION_SET_VERSION,
             actions: actions,
         })
     }
@@ -70,6 +93,7 @@ impl From<ActionSetRaw> for ActionSet {
     /// missing id can be repaired before anything downstream resolves one.
     fn from(value: ActionSetRaw) -> Self {
         let name = value.name;
+        let version = value.version;
 
         let mut actions = value.actions;
 
@@ -97,6 +121,7 @@ impl From<ActionSetRaw> for ActionSet {
 
         Self {
             name: name,
+            version: version,
             actions: actions,
         }
     }
@@ -105,6 +130,7 @@ impl From<ActionSet> for ActionSetRaw {
     fn from(value: ActionSet) -> Self {
         Self {
             name: value.name,
+            version: value.version,
             actions: value.actions.into_iter().map(|act| act.wrapped.as_ref().clone()).collect()
         }
     }

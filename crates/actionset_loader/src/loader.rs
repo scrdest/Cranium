@@ -509,6 +509,34 @@ mod tests {
         assert_eq!(round_tripped.actions.len(), original.actions.len());
     }
 
+    /// A declared version reaches the parsed ActionSet, and survives both directions.
+    #[test]
+    fn a_declared_version_is_carried_through() {
+        let source = "ActionSet(name: \"versioned\", version: 7, actions: [])";
+
+        let set = RonActionSetLoader::from_slice(source.as_bytes())
+            .expect("the snippet should parse");
+
+        assert_eq!(set.version, 7);
+
+        let serialized = ron::to_string(&set).expect("an ActionSet should serialize");
+        let round_tripped = ron::from_str::<ActionSet>(&serialized)
+            .expect("a serialized ActionSet should read back");
+
+        assert_eq!(round_tripped.version, 7);
+    }
+
+    /// Content authored before the field existed is revision 1, not a parse failure.
+    #[test]
+    fn an_absent_version_defaults_to_one() {
+        let source = "ActionSet(name: \"legacy\", actions: [])";
+
+        let set = RonActionSetLoader::from_slice(source.as_bytes())
+            .expect("the snippet should parse");
+
+        assert_eq!(set.version, cranium_core::actionset::DEFAULT_ACTION_SET_VERSION);
+    }
+
     #[test]
     fn test_load_json() {
         run_loader_test::<JsonActionSetLoader>("test_assets://simpleagent.json");

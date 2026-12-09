@@ -431,14 +431,15 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   between Packs, equal priorities break lexically by Pack id so the winner does not depend on
   registration order, and two `Unscoped` claims stay last-write-wins. Curves keep their
   reserved-builtin early return ahead of the ledger.
-- **Authoring pipeline: validate, version, manifest** (decided, unbuilt). Load is parse-only
-  today - one error per file, first failure wins, a bad pack half-applies - and registration is
-  last-write-wins across async loads, so two mods defining one key resolve nondeterministically.
-  Intended shape: a validator emitting aggregated diagnostics with "did you mean" against the
-  live registries; asset migration at the untyped (`Value`) layer rather than after typed parse,
-  which is the same additive-only trap this file records for saves; `schemars` schemas generated
-  from the raw types behind a regenerate-and-diff CI job; and an
-  `ActionSetManifest { id, version, content_hash }` emitted on apply for save pinning.
+- **Authoring pipeline: validate, version, manifest** (validator and manifest implemented; the
+  untyped-layer migration and schemas are not). Load is parse-only today - one error per file,
+  first failure wins, a bad pack half-applies - and registration is last-write-wins across async
+  loads, so two mods defining one key resolve nondeterministically. Built: the validator described
+  below, which emits aggregated diagnostics with "did you mean" against the live registries, and
+  `ActionSetManifest`, which pins each committed set by content for save pinning. Still to build:
+  asset migration at the untyped (`Value`) layer rather than after typed parse, which is the same
+  additive-only trap this file records for saves; and `schemars` schemas generated from the raw
+  types behind a regenerate-and-diff CI job.
 - **Hysteresis and perseveration as stock considerations** (decided, unbuilt). The substrate is
   an `ActionHistory` component on the AI entity: a bounded ring of
   `{ ActionId, ContextFingerprint, tick, outcome }`. It is ephemeral - cleared on promotion and
@@ -494,9 +495,30 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   after a batch of arrivals, every stored report is compared against one recomputed from the
   asset and the live registries.
   
-  Still open: `ActionSetManifest` with id, version and content hash; the untyped-layer asset
-  migration; and `schemars` schemas with regenerate-and-diff CI, deferred to its own round
-  because it needs a new dependency.
+  `ActionSetManifest` (in `manifest.rs`) pins each committed ActionSet as
+  `{ action_set, pack, version, content_hash, action_count }` - keyed by content rather than by
+  name, because a name can be retuned between sessions and a pin that accepts that silently is
+  worthless. The fingerprint is hand-rolled FNV-1a over a canonical form: `DefaultHasher` is not
+  stable across Rust releases, and a pin has to mean the same thing in every shipped build.
+  
+  Two canonicalisation rules carry the weight. Action order is preserved, because the engine
+  keeps the first candidate that beats the running best, so reordering is an authoring change
+  with an observable effect. Parameter order is sorted, because the iteration order of a hash map
+  is unspecified, and hashing it verbatim would fingerprint identical content differently between
+  two runs of the same build. `-0.0` and `0.0` hash alike, every NaN normalises to one pattern,
+  and each parameter variant is tagged, so `Int(3)` and `Float(3.0)` are different parameters.
+  
+  The pin follows the store, not the file: it is written when a set commits, so a rejected reload
+  leaves the running content pinned, and removing the asset forgets it. `pack_of` reads the ids
+  rather than `ActionSetOrigin`, since the origin is derived once per set from the first scoped id
+  and cannot show a set that disagrees with itself. `pack_hash` and `fingerprint` fold entries in
+  name order, so neither depends on load order.
+  
+  `ActionSet::version` is the one field the manifest needed from the untyped-layer migration; it
+  defaults to 1 when absent, so content authored before it existed still loads and still pins.
+  
+  Still open: the untyped-layer asset migration, and `schemars` schemas with regenerate-and-diff
+  CI, deferred to its own round because it needs a new dependency.
 - **Consideration parameters and action identity** (implemented). `ConsiderationData` carries
   `params`, a named `f32` map authored per Action/Consideration pair and handed to the system
   behind a refcounted pointer, so passing it costs a refcount bump rather than a map copy.
