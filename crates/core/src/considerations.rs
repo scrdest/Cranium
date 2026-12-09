@@ -360,6 +360,7 @@ impl AcceptsConsiderationRegistrations for World {
         let system_key = ConsiderationIdentifier::from(key);
         // Registration is adjudicated before the insert: the tier each key claims decides whether
         // this one may take it, so the loser is named in the log rather than silently ejecting.
+        #[allow(unused_variables)]
         let (allowed, tier, existing) = crate::identifiers::adjudicate_key_claim(
             self,
             crate::identifiers::RegistryKind::Considerations,

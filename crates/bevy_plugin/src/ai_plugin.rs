@@ -229,6 +229,19 @@ impl TryFrom<CraniumPluginBuilder> for CraniumPlugin {
 
 impl Plugin for CraniumPlugin {
     fn build(&self, app: &mut App) {
+        // Present only when tracing is compiled in: no resource means the decision loop has
+        // nothing to write to and skips the whole path.
+        #[cfg(feature = "traces")]
+        app.init_resource::<cranium_core::traces::DecisionTraces>();
+
+        // ActionSets are validated where they arrive, and only committed when they pass.
+        #[cfg(feature = "include_actionset_loader")]
+        app.init_resource::<cranium_core::validation_assets::ValidationReports>()
+            .add_systems(
+                Update,
+                cranium_core::validation_assets::validate_loaded_action_sets,
+            );
+
         #[cfg(feature = "include_actionset_loader")]
         if self.include_actionset_loader {
             app

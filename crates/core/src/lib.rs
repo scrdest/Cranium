@@ -26,6 +26,8 @@ pub mod errors;
 pub mod entity_identifier;
 pub mod events;
 pub mod hysteresis;
+pub mod traces;
+pub mod validation;
 pub mod identifiers;
 pub mod lods;
 // pub mod memories;
@@ -37,3 +39,6 @@ pub mod schedule;
 pub mod smart_object;
 mod thread_safe_wrapper;
 pub mod types;
+
+#[cfg(feature = "actionset_loader")]
+pub mod validation_assets;

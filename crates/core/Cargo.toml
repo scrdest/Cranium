@@ -46,7 +46,9 @@ reflectmap_persistence = [
 reflectmap_keys_by_name_const = []
 
 std = ["bevy/std"]
-debug = ["bevy/debug"]
+# Records why a decision came out the way it did. Scopes itself to one focused AI at a time.
+traces = []
+debug = ["bevy/debug", "traces"]
 
 # Uses no_std-friendly replacements for all types affected by no_std-ness. 
 # Note that these may be less performant or otherwise have unique concerns!

@@ -1068,6 +1068,7 @@ impl AcceptsCurveRegistrations for bevy::prelude::World {
 
         // Registration is adjudicated before the insert: the tier each key claims decides whether
         // this one may take it, so the loser is named in the log rather than silently ejecting.
+        #[allow(unused_variables)]
         let (allowed, tier, existing) = crate::identifiers::adjudicate_key_claim(
             self,
             crate::identifiers::RegistryKind::Curves,
@@ -1123,3 +1124,15 @@ impl AcceptsCurveRegistrations for bevy::prelude::App {
     }
 }
 
+
+impl UtilityCurveRegistry {
+    /// The registered curve keys, for diagnostics that need to suggest one.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.mapping.keys().map(|key| key.as_str())
+    }
+
+    /// How many curves are registered.
+    pub fn len(&self) -> usize {
+        self.mapping.len()
+    }
+}

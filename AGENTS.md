@@ -456,6 +456,47 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   `HysteresisClock`. The buffer keeps the Context itself rather than a digest, because a
   `ReflectMap` offers no guaranteed value hash and a key-only hash would conflate two targets
   of the same Action - which is exactly the case hysteresis exists to tell apart.
+
+- **Score traces** (implemented, one gap left). `traces.rs` holds the vocabulary:
+  `TraceSubject` and `TraceOutcome` as separate axes so granularity lives on the subject,
+  the bounded `TraceSink` drawer (tier first, weight second, so a flood of ceiling skips can
+  never evict a scored runner-up), `TraceFocus` (AI mandatory, inclusion sets, decision
+  budget) and `DecisionTraces`, the stash. Recording covers the winner, displaced candidates,
+  cuts and ceiling skips, plus per-decision counters; `Template` granularity collapses targets
+  from real visit counts. The `traces` feature decides whether the plugin creates the stash at
+  all - no resource means the decision loop has nothing to write to and skips the whole path.
+  
+  
+  Covered end to end: `crates/core/tests/decision_trace.rs` drives the real request pipeline
+  (drain, select, engine, maintain) in a bare `App` and asserts that a focused AI records a
+  winner while an unfocused one records nothing.
+
+- **Content validation** (implemented, cross-asset checks still open). `validation.rs` in core
+  is asset-free and engine-free: `Severity`, stable `DiagnosticCode` strings, `Diagnostic`,
+  `ValidationReport`, `did_you_mean` with a length-scaled edit distance, and
+  `validate_action_set` over a `ValidationContext` trait, so a host that is not running Bevy
+  can validate its own content through the same entry point.
+  
+  `validation_assets.rs` (core, behind `actionset_loader`) is the Bevy adapter: it lives in
+  core because only core has `bevy` as a direct dependency, and only core has `ActionSet` as
+  an `Asset`. `RegistrySnapshot` asks the curve question exactly as the engine does, so
+  built-in curves do not false-positive; `ValidationReports` keeps reports, an `AssetId`
+  index and a generation counter; `validate_loaded_action_sets` commits only ActionSets that
+  pass, so a broken reload leaves the previously committed copy in place.
+  
+  Cross-asset checks are in. `ClaimLedger` (pure, in `validation.rs`) records which ActionSet
+  owns which key, keyed by `ClaimKind`; `validate_claims` reports `E-CONTESTED-KEY` and names
+  the current owner rather than letting load order pick the winner silently. The glue claims
+  keys only when a set actually commits, and re-claims the committed copy after a rejected
+  reload, so a broken file cannot free a key for someone else to take.
+  
+  `stored_reports_match_a_full_revalidation` pins incremental processing against a full pass:
+  after a batch of arrivals, every stored report is compared against one recomputed from the
+  asset and the live registries.
+  
+  Still open: `ActionSetManifest` with id, version and content hash; the untyped-layer asset
+  migration; and `schemars` schemas with regenerate-and-diff CI, deferred to its own round
+  because it needs a new dependency.
 - **Consideration parameters and action identity** (implemented). `ConsiderationData` carries
   `params`, a named `f32` map authored per Action/Consideration pair and handed to the system
   behind a refcounted pointer, so passing it costs a refcount bump rather than a map copy.

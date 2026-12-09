@@ -25,7 +25,7 @@ use bevy::prelude::*;
 
 use crate::considerations::{ConsiderationInputs, ConsiderationOutputs, ConsiderationParams};
 use crate::identifiers::ActionId;
-use crate::types::{ActionContextRef, ActionScore, CraniumList, CraniumRwLock};
+use crate::types::{ActionContextRef, ActionScore, CraniumList};
 
 /// How many past Actions an [`ActionHistory`] keeps before the oldest is dropped.
 /// 

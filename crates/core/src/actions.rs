@@ -56,6 +56,20 @@ pub struct ScoredAction {
     pub score: types::ActionScore,
 }
 
+/// Where a template definition came from.
+/// 
+/// Distinct from [`ActionId`](crate::identifiers::ActionId), which names the Action: this says
+/// which ActionSet published that definition, so a decision can be traced back to its source.
+/// Baked in by the raw bridge, which is the only stage that knows the parent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionSetOrigin {
+    /// The name of the ActionSet, which is also the key it is stored under.
+    pub action_set: String,
+
+    /// The pack its ids declare, if they declare one.
+    pub pack: Option<String>,
+}
+
 
 /// An ActionTemplate is a 'partial' Action (in the sense of a partial function).
 /// It represents an abstract activity an AI may undertake without a specific target.
@@ -112,6 +126,14 @@ pub struct ActionTemplate {
     /// Defaults to `false`, so existing ActionSets are unaffected and `Multi` stays the default.
     #[cfg_attr(any(feature = "actionset_loader"), serde(default))]
     pub single_valued_context: bool,
+
+    /// The ActionSet this template was loaded from.
+    /// 
+    /// Excluded from reflection: it is derived provenance, not authored content, and it would
+    /// otherwise show up in every diff of the asset.
+    #[reflect(ignore)]
+    #[cfg_attr(any(feature = "actionset_loader"), serde(skip))]
+    pub origin: Option<ActionSetOrigin>,
 }
 
 impl ActionTemplate {
@@ -141,6 +163,7 @@ impl ActionTemplate {
             lod_min: lod_min,
             lod_max: lod_max,
             single_valued_context: false,
+            origin: None,
         }
     }
 
@@ -150,6 +173,12 @@ impl ActionTemplate {
     /// is only adequate as a legacy fallback: distinct names can slug to the same value.
     pub fn with_id<AI: Into<crate::identifiers::ActionId>>(mut self, id: AI) -> Self {
         self.id = id.into();
+        self
+    }
+
+    /// Records where this template came from.
+    pub fn with_origin(mut self, origin: ActionSetOrigin) -> Self {
+        self.origin = Some(origin);
         self
     }
 
@@ -312,6 +341,7 @@ impl AcceptsActionHandlerRegistrations for World {
 
         // Registration is adjudicated before the insert: the tier each key claims decides whether
         // this one may take it, so the loser is named in the log rather than silently ejecting.
+        #[allow(unused_variables)]
         let (allowed, tier, existing) = crate::identifiers::adjudicate_key_claim(
             self,
             crate::identifiers::RegistryKind::ActionHandlers,

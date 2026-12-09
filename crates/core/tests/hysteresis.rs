@@ -9,8 +9,9 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::prelude::*;
 use cranium_core::actions::ActionTemplate;
 use cranium_core::considerations::{
-    AcceptsConsiderationRegistrations, ConsiderationInputs, ConsiderationKeyToSystemMap,
-    ConsiderationOutputs, ConsiderationParams,
+    AcceptsConsiderationRegistrations, 
+    ConsiderationKeyToSystemMap,
+    ConsiderationParams,
 };
 use cranium_core::context::Context;
 use cranium_core::hysteresis::{

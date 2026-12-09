@@ -20,6 +20,7 @@ cranium-actionset-loader = {version = "0.4.0", path = "../actionset_loader", opt
 [dev-dependencies]
 
 [features]
+traces = ["cranium-core/traces"]
 default = ["std"]
 
 # Adds plugins needed to operate the AI Server mode of Cranium.

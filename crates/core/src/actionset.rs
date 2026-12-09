@@ -56,34 +56,51 @@ impl ActionSet {
 
     /// Construct an ActionSet from a name and a list of raw ActionTemplate values (non-refcounted, owned)
     pub fn new_raw<IS: Into<String>>(name: IS, actions: crate::types::CraniumList<ActionTemplate>) -> Self {
-        Self {
+        // Deliberately the same path as deserialization: provenance has one home.
+        Self::from(ActionSetRaw {
             name: name.into(),
-            actions: actions.into_iter().map(|act| ThreadSafeRef::new_from_ref(act.into())).collect(),
-        }
+            actions: actions,
+        })
     }
 }
-
 impl From<ActionSetRaw> for ActionSet {
     /// Promotes the serialized form into runtime state, filling in any id the content omitted.
     /// 
     /// This is the only place the two representations meet, which makes it the only place a
     /// missing id can be repaired before anything downstream resolves one.
     fn from(value: ActionSetRaw) -> Self {
-        Self {
-            name: value.name,
-            actions: value
-                .actions
-                .into_iter()
-                .map(|mut act| {
-                    act.ensure_id();
+        let name = value.name;
 
-                    ThreadSafeRef::new_from_ref(act.into())
-                })
-                .collect(),
+        let mut actions = value.actions;
+
+        for act in actions.iter_mut() {
+            act.ensure_id();
+        }
+
+        // Provenance comes from the ids, so it only exists once they are filled in.
+        let pack = actions
+            .iter()
+            .find_map(|act| act.id.as_str().split_once(':').map(|(pack, _)| String::from(pack)))
+        ;
+
+        let actions = actions
+            .into_iter()
+            .map(|mut act| {
+                act.origin = Some(crate::actions::ActionSetOrigin {
+                    action_set: name.clone(),
+                    pack: pack.clone(),
+                });
+
+                ThreadSafeRef::new_from_ref(act.into())
+            })
+            .collect();
+
+        Self {
+            name: name,
+            actions: actions,
         }
     }
 }
-
 impl From<ActionSet> for ActionSetRaw {
     fn from(value: ActionSet) -> Self {
         Self {

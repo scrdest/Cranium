@@ -21,6 +21,7 @@ use crate::events::{AiActionPickedEvent, AiActionPickedMessage, AiActionPickedPa
 use crate::lods::{AILevelOfDetail};
 use crate::pawn::Pawn;
 use crate::smart_object::ActionSetStore;
+use crate::traces::DecisionTraces;
 use crate::types::{self, ActionContextRef, ActionScore, ActionTemplateRef};
 
 
@@ -214,6 +215,7 @@ pub fn decision_engine(
     pawn_query: Query<Option<&Pawn>>,
     utility_curve_registry: Option<Res<UtilityCurveRegistry>>,
     no_match_strategy_config: Option<Res<NoCurveMatchStrategyConfig>>,
+    decision_traces: Option<Res<DecisionTraces>>,
     parallel_commands: ParallelCommands,
 ) {
     let maybe_thread_pool = bevy::tasks::ComputeTaskPool::try_get();
@@ -243,6 +245,7 @@ pub fn decision_engine(
                                 &pawn_query,
                                 &utility_curve_registry,
                                 &no_match_strategy_config,
+                                &decision_traces,
                                 &mut commands,
                             );
                         })
@@ -270,6 +273,7 @@ pub fn decision_engine(
                         &pawn_query,
                         &utility_curve_registry,
                         &no_match_strategy_config,
+                        &decision_traces,
                         &mut commands,
                     );
                 }
@@ -293,6 +297,7 @@ fn run_decision_for_request(
     pawn_query: &Query<Option<&Pawn>>,
     utility_curve_registry: &Option<Res<UtilityCurveRegistry>>,
     no_match_strategy_config: &Option<Res<NoCurveMatchStrategyConfig>>,
+    decision_traces: &Option<Res<DecisionTraces>>,
     commands: &mut Commands,
 ) {
     #[cfg(feature = "logging")]
@@ -399,6 +404,25 @@ fn run_decision_for_request(
         audience, &smartobjects.actionset_refs
     );
 
+    // Resolved once per decision: an unfocused AI pays one comparison and nothing else.
+    let trace_active = decision_traces
+        .as_ref()
+        .map(|traces| traces.is_focused_on(audience.entity()))
+        .unwrap_or(false)
+    ;
+
+    let trace_granularity = decision_traces
+        .as_ref()
+        .map(|traces| traces.granularity())
+        .unwrap_or_default()
+    ;
+
+    let mut trace_sink = crate::traces::TraceSink::new(
+        crate::traces::DEFAULT_RUNNER_UP_CAPACITY
+    );
+    
+    let mut trace_counters = crate::traces::TraceCounters::default();
+
     // Flags to abandon a Decision Engine run entirely due to a serious error 
     // (most likely, a poisoned lock).
     //
@@ -411,6 +435,10 @@ fn run_decision_for_request(
 
     // 2. Emit a request for Context for each ActionTemplate.
     for action_template in available_actions {
+        if trace_active {
+            trace_counters.candidates_seen += 1;
+        }
+
         if abort_processing.is_some() {
             // abort_processing functions as a flag to abandon this run entirely
             break
@@ -504,6 +532,10 @@ fn run_decision_for_request(
         };
 
         for ctx in contexts {
+            if trace_active {
+                trace_sink.note_scanned(&action_template.id);
+            }
+
             // A flag that indicates the whole processed Context is unusable; 
             // when true, this loop should continue out to the next value and
             // any nested loop should break ASAP to avoid wasting processing.
@@ -537,6 +569,21 @@ fn run_decision_for_request(
                     // (and so the final score for Heal is 5.0 * 0.0 => 0.0)
                     // 
                     // Here, we are tracking the top SCORE, not top PRIORITY processed, so skipping is valid.
+                    if trace_active {
+                        trace_counters.below_ceiling += 1;
+
+                        let subject =
+                            trace_sink.subject(&action_template.id, &ctx_ref, trace_granularity);
+
+                        trace_sink.consider(crate::traces::TraceEntry {
+                            subject: subject,
+                            outcome: crate::traces::TraceOutcome::BelowCeiling {
+                                priority: action_template.priority,
+                                ceiling: *some_curr_best,
+                            },
+                        });
+                    }
+
                     continue;
                 }
             }
@@ -725,6 +772,26 @@ fn run_decision_for_request(
                                 &cons.consideration_name, 
                             );
                             curr_score = types::MIN_CONSIDERATION_SCORE;
+                            
+                            if trace_active {
+                                trace_sink.note_dropped(&action_template.id);
+                                trace_counters.cut += 1;
+
+                                let subject = trace_sink.subject(
+                                    &action_template.id,
+                                    &ctx_ref,
+                                    trace_granularity,
+                                );
+
+                                trace_sink.consider(crate::traces::TraceEntry {
+                                    subject: subject,
+                                    outcome: crate::traces::TraceOutcome::Cut {
+                                        consideration: cons.consideration_name.clone(),
+                                        progress: curr_score,
+                                    },
+                                });
+                            }
+
                             skip_this_context = true; 
                             break
                         }
@@ -882,6 +949,26 @@ fn run_decision_for_request(
                     );
 
                     // Update frontrunner.
+                    if trace_active {
+                        trace_counters.scored += 1;
+
+                        if let Some((old_score, old_template, old_context)) = best_scoring_triple.as_ref() {
+                            let subject = trace_sink.subject(
+                                &old_template.id,
+                                old_context,
+                                trace_granularity,
+                            );
+
+                            trace_sink.consider(crate::traces::TraceEntry {
+                                subject: subject,
+                                outcome: crate::traces::TraceOutcome::Displaced {
+                                    score: *old_score,
+                                    by: prioritized_score,
+                                },
+                            });
+                        }
+                    }
+
                     best_scoring_triple = Some((prioritized_score, action_template.clone(), ctx_ref))
                 }
             }
@@ -936,6 +1023,32 @@ fn run_decision_for_request(
                 // the FFI layer can honour it without reaching back into the ActionSet.
                 single_valued_context: best_template.single_valued_context,
             };
+
+            // One check per decision: an AI that is not focused pays a single comparison.
+            if let Some(traces) = decision_traces.as_ref() {
+                if traces.is_focused_on(audience.entity()) {
+                    let winner_subject = trace_sink.subject(
+                        &best_template.id, 
+                        &best_context, 
+                        trace_granularity,
+                    );
+
+                    traces.store(crate::traces::DecisionTrace {
+                        decision: crate::traces::next_decision_id(),
+                        ai: audience.entity(),
+                        granularity: traces.granularity(),
+                        winner: Some(crate::traces::TraceEntry {
+                            subject: winner_subject,
+                            outcome: crate::traces::TraceOutcome::Ranked {
+                                score: best_score,
+                                rank: 0,
+                            },
+                        }),
+                        runner_ups: trace_sink.take_slots(),
+                        counters: trace_counters,
+                    });
+                }
+            }
 
             if decision_engine_config.emit_picked_event {
                 let pick_evt = AiActionPickedEvent {
