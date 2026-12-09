@@ -10,6 +10,7 @@ use cranium_core::bevy::platform::collections::HashMap;
 use cranium_core::bevy::platform::sync::Arc;
 use cranium_core::bevy::prelude::*;
 use cranium_core::bevy::{platform::sync::{Mutex, MutexGuard, OnceLock}};
+#[cfg(feature = "logging")]
 use cranium_core::bevy::log;
 use cranium_core::ai::AIController;
 use cranium_core::actions::ActionKey;

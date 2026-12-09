@@ -7,6 +7,7 @@ use core::time::Duration;
 use core::{sync::atomic};
 
 use cranium_core::bevy::prelude::*;
+#[cfg(feature = "logging")]
 use cranium_core::bevy::log;
 
 use cranium_bevy_plugin::CraniumPlugin;

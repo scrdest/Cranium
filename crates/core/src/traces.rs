@@ -166,8 +166,8 @@ pub struct TraceCounters {
 
 /// The bounded runner-up drawer for one focused decision.
 /// 
-/// Reused across decisions rather than rebuilt, so tracing a decision allocates nothing once
-/// the drawer has warmed up.
+/// Built for one traced decision and dropped with it. An untraced decision never
+/// constructs one at all.
 #[derive(Debug, Clone, Default)]
 pub struct TraceSink {
     capacity: usize,
@@ -442,6 +442,57 @@ impl DecisionTraces {
             .read()
             .map(|guard| guard.is_active() && guard.ai == Some(ai))
             .unwrap_or(false)
+    }
+}
+
+/// The in-progress trace for one focused decision.
+/// 
+/// Only built when the decision belongs to the traced AI, so an unfocused decision never
+/// constructs a drawer or a counter block at all.
+#[derive(Debug, Clone)]
+pub struct ActiveTrace {
+    /// How targets are distinguished in this trace.
+    pub granularity: TraceGranularity,
+
+    /// The runner-up drawer for this decision.
+    pub sink: TraceSink,
+
+    /// The per-decision totals behind the drawer.
+    pub counters: TraceCounters,
+}
+
+impl ActiveTrace {
+    /// A fresh trace for one decision, at the requested grain.
+    pub fn new(granularity: TraceGranularity) -> Self {
+        Self {
+            granularity,
+            sink: TraceSink::new(DEFAULT_RUNNER_UP_CAPACITY),
+            counters: TraceCounters::default(),
+        }
+    }
+
+    /// Folds the drawer and its totals into a finished trace for the winning candidate.
+    pub fn finish(
+        &mut self,
+        decision: u64,
+        ai: Entity,
+        action: &ActionId,
+        context: &ActionContextRef,
+        score: ActionScore,
+    ) -> DecisionTrace {
+        let winner = TraceEntry {
+            subject: self.sink.subject(action, context, self.granularity),
+            outcome: TraceOutcome::Ranked { score, rank: 0 },
+        };
+
+        DecisionTrace {
+            decision,
+            ai,
+            granularity: self.granularity,
+            winner: Some(winner),
+            runner_ups: self.sink.take_slots(),
+            counters: self.counters,
+        }
     }
 }
 

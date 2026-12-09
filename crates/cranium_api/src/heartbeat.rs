@@ -26,6 +26,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use core::{num::NonZero, sync::atomic, time::Duration};
 use cranium_core::bevy::{prelude::*};
+#[cfg(feature = "logging")]
 use cranium_core::bevy::log;
 
 

@@ -404,24 +404,13 @@ fn run_decision_for_request(
         audience, &smartobjects.actionset_refs
     );
 
-    // Resolved once per decision: an unfocused AI pays one comparison and nothing else.
-    let trace_active = decision_traces
+    // Resolved once per decision: an unfocused AI pays one comparison and nothing else, and
+    // never builds a drawer - so an untraced decision pays nothing at all for tracing.
+    let mut active_trace = decision_traces
         .as_ref()
-        .map(|traces| traces.is_focused_on(audience.entity()))
-        .unwrap_or(false)
+        .filter(|traces| traces.is_focused_on(audience.entity()))
+        .map(|traces| crate::traces::ActiveTrace::new(traces.granularity()))
     ;
-
-    let trace_granularity = decision_traces
-        .as_ref()
-        .map(|traces| traces.granularity())
-        .unwrap_or_default()
-    ;
-
-    let mut trace_sink = crate::traces::TraceSink::new(
-        crate::traces::DEFAULT_RUNNER_UP_CAPACITY
-    );
-    
-    let mut trace_counters = crate::traces::TraceCounters::default();
 
     // Flags to abandon a Decision Engine run entirely due to a serious error 
     // (most likely, a poisoned lock).
@@ -435,8 +424,8 @@ fn run_decision_for_request(
 
     // 2. Emit a request for Context for each ActionTemplate.
     for action_template in available_actions {
-        if trace_active {
-            trace_counters.candidates_seen += 1;
+        if let Some(trace) = active_trace.as_mut() {
+            trace.counters.candidates_seen += 1;
         }
 
         if abort_processing.is_some() {
@@ -532,8 +521,8 @@ fn run_decision_for_request(
         };
 
         for ctx in contexts {
-            if trace_active {
-                trace_sink.note_scanned(&action_template.id);
+            if let Some(trace) = active_trace.as_mut() {
+                trace.sink.note_scanned(&action_template.id);
             }
 
             // A flag that indicates the whole processed Context is unusable; 
@@ -569,13 +558,13 @@ fn run_decision_for_request(
                     // (and so the final score for Heal is 5.0 * 0.0 => 0.0)
                     // 
                     // Here, we are tracking the top SCORE, not top PRIORITY processed, so skipping is valid.
-                    if trace_active {
-                        trace_counters.below_ceiling += 1;
+                    if let Some(trace) = active_trace.as_mut() {
+                        trace.counters.below_ceiling += 1;
 
                         let subject =
-                            trace_sink.subject(&action_template.id, &ctx_ref, trace_granularity);
+                            trace.sink.subject(&action_template.id, &ctx_ref, trace.granularity);
 
-                        trace_sink.consider(crate::traces::TraceEntry {
+                        trace.sink.consider(crate::traces::TraceEntry {
                             subject: subject,
                             outcome: crate::traces::TraceOutcome::BelowCeiling {
                                 priority: action_template.priority,
@@ -773,17 +762,17 @@ fn run_decision_for_request(
                             );
                             curr_score = types::MIN_CONSIDERATION_SCORE;
                             
-                            if trace_active {
-                                trace_sink.note_dropped(&action_template.id);
-                                trace_counters.cut += 1;
+                            if let Some(trace) = active_trace.as_mut() {
+                                trace.sink.note_dropped(&action_template.id);
+                                trace.counters.cut += 1;
 
-                                let subject = trace_sink.subject(
+                                let subject = trace.sink.subject(
                                     &action_template.id,
                                     &ctx_ref,
-                                    trace_granularity,
+                                    trace.granularity,
                                 );
 
-                                trace_sink.consider(crate::traces::TraceEntry {
+                                trace.sink.consider(crate::traces::TraceEntry {
                                     subject: subject,
                                     outcome: crate::traces::TraceOutcome::Cut {
                                         consideration: cons.consideration_name.clone(),
@@ -949,17 +938,17 @@ fn run_decision_for_request(
                     );
 
                     // Update frontrunner.
-                    if trace_active {
-                        trace_counters.scored += 1;
+                    if let Some(trace) = active_trace.as_mut() {
+                        trace.counters.scored += 1;
 
                         if let Some((old_score, old_template, old_context)) = best_scoring_triple.as_ref() {
-                            let subject = trace_sink.subject(
+                            let subject = trace.sink.subject(
                                 &old_template.id,
                                 old_context,
-                                trace_granularity,
+                                trace.granularity,
                             );
 
-                            trace_sink.consider(crate::traces::TraceEntry {
+                            trace.sink.consider(crate::traces::TraceEntry {
                                 subject: subject,
                                 outcome: crate::traces::TraceOutcome::Displaced {
                                     score: *old_score,
@@ -1024,30 +1013,17 @@ fn run_decision_for_request(
                 single_valued_context: best_template.single_valued_context,
             };
 
-            // One check per decision: an AI that is not focused pays a single comparison.
-            if let Some(traces) = decision_traces.as_ref() {
-                if traces.is_focused_on(audience.entity()) {
-                    let winner_subject = trace_sink.subject(
-                        &best_template.id, 
-                        &best_context, 
-                        trace_granularity,
-                    );
-
-                    traces.store(crate::traces::DecisionTrace {
-                        decision: crate::traces::next_decision_id(),
-                        ai: audience.entity(),
-                        granularity: traces.granularity(),
-                        winner: Some(crate::traces::TraceEntry {
-                            subject: winner_subject,
-                            outcome: crate::traces::TraceOutcome::Ranked {
-                                score: best_score,
-                                rank: 0,
-                            },
-                        }),
-                        runner_ups: trace_sink.take_slots(),
-                        counters: trace_counters,
-                    });
-                }
+            // Already gated on focus: no drawer exists unless this AI is the one traced.
+            if let (Some(trace), Some(traces)) =
+                (active_trace.as_mut(), decision_traces.as_ref())
+            {
+                traces.store(trace.finish(
+                    crate::traces::next_decision_id(),
+                    audience.entity(),
+                    &best_template.id,
+                    &best_context,
+                    best_score,
+                ));
             }
 
             if decision_engine_config.emit_picked_event {

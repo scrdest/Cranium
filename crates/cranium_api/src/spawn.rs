@@ -11,6 +11,7 @@ use cranium_core::bevy::platform::sync::Arc;
 // We need this import or Cargo complains about panic unwinding vOv
 use cranium_core::bevy::prelude::*;
 
+#[cfg(feature = "logging")]
 use cranium_core::bevy::log;
 use cranium_core::bevy::reflect::{
     serde::TypedReflectDeserializer,
