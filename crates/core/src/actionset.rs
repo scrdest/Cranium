@@ -38,6 +38,8 @@ use serde::{Serialize, Deserialize};
     derive(Serialize, Deserialize), 
     serde(rename = "ActionSet")
 )]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "ActionSet"))]
 pub struct ActionSetRaw {
     name: String,
 

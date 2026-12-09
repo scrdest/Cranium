@@ -31,6 +31,7 @@ use serde::{Serialize, Deserialize};
 #[derive(Clone, Debug, PartialEq, Reflect)]
 #[cfg_attr(any(feature = "actionset_loader"), derive(Serialize, Deserialize))]
 #[cfg_attr(any(feature = "actionset_loader"), serde(untagged))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum ParamValue {
     /// A whole number: a tick count, a repeat limit, a threshold.
     Int(i64),
@@ -144,6 +145,7 @@ mod params_serde {
 }
 #[derive(Clone, Debug, Reflect)]
 #[cfg_attr(feature = "actionset_loader", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConsiderationData {
     #[cfg_attr(any(feature = "actionset_loader"), serde(rename="consideration"))]
     pub consideration_name: ConsiderationIdentifier,
@@ -156,6 +158,7 @@ pub struct ConsiderationData {
 
     /// Parameters this Action passes to the Consideration, keyed by name.
     #[cfg_attr(any(feature = "actionset_loader"), serde(default, with = "params_serde"))]
+    #[cfg_attr(feature = "schema", schemars(with = "alloc::collections::BTreeMap<String, ParamValue>"))]
     pub params: ConsiderationParams,
 }
 

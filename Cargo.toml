@@ -96,6 +96,12 @@ testing = [
   "cranium-bevy-plugin",
 ]
 
+# Generates a JSON Schema for authored ActionSet content, so an editor can validate a pack
+# before the loader ever sees it. The checked-in copy lives in crates/core/schema/.
+schema = [
+    "cranium-core/schema",
+]
+
 nostd_support = [
     "cranium-core/nostd_support",
     "cranium-actionset-loader?/nostd_support",

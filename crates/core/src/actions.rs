@@ -62,6 +62,7 @@ pub struct ScoredAction {
 /// which ActionSet published that definition, so a decision can be traced back to its source.
 /// Baked in by the raw bridge, which is the only stage that knows the parent.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActionSetOrigin {
     /// The name of the ActionSet, which is also the key it is stored under.
     pub action_set: String,
@@ -86,6 +87,7 @@ pub struct ActionSetOrigin {
 /// 4) a Priority multiplier for the final score to make certain activities intrinsically higher priority (e.g. 1.5).
 #[derive(Debug, Clone, Reflect)]
 #[cfg_attr(any(feature = "actionset_loader"), derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActionTemplate {
     // 
     // name = identifier. Two ActionTemplates may share the same function (as an implementation detail), 

@@ -24,6 +24,7 @@ use serde::{Serialize, Deserialize};
 #[derive(Reflect, Clone, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(any(feature = "actionset_loader"), derive(Serialize, Deserialize))]
 #[cfg_attr(any(feature = "actionset_loader"), serde(transparent))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ContextFetcherIdentifier(pub String);
 
 impl ContextFetcherIdentifier {
@@ -73,6 +74,7 @@ impl Borrow<String> for &ContextFetcherIdentifier {
 #[derive(Reflect, Clone, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(any(feature = "actionset_loader"), derive(Serialize, Deserialize))]
 #[cfg_attr(any(feature = "actionset_loader"), serde(transparent))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CurveIdentifier(String);
 
 impl CurveIdentifier {
@@ -122,6 +124,7 @@ impl Borrow<String> for &CurveIdentifier {
 #[derive(Reflect, Clone, Debug, Hash, PartialEq, Eq)]
 #[cfg_attr(any(feature = "actionset_loader"), derive(Serialize, Deserialize))]
 #[cfg_attr(any(feature = "actionset_loader"), serde(transparent))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConsiderationIdentifier(String);
 
 
@@ -350,6 +353,7 @@ impl core::fmt::Display for PackId {
 #[derive(Reflect, Clone, Debug, Hash, PartialEq, Eq, Default)]
 #[cfg_attr(any(feature = "actionset_loader"), derive(Serialize, Deserialize))]
 #[cfg_attr(any(feature = "actionset_loader"), serde(transparent))]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ActionId(String);
 
 impl ActionId {

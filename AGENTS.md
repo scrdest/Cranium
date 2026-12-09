@@ -431,15 +431,15 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   between Packs, equal priorities break lexically by Pack id so the winner does not depend on
   registration order, and two `Unscoped` claims stay last-write-wins. Curves keep their
   reserved-builtin early return ahead of the ledger.
-- **Authoring pipeline: validate, version, manifest** (validator and manifest implemented; the
-  untyped-layer migration and schemas are not). Load is parse-only today - one error per file,
-  first failure wins, a bad pack half-applies - and registration is last-write-wins across async
-  loads, so two mods defining one key resolve nondeterministically. Built: the validator described
-  below, which emits aggregated diagnostics with "did you mean" against the live registries, and
-  `ActionSetManifest`, which pins each committed set by content for save pinning. Still to build:
-  asset migration at the untyped (`Value`) layer rather than after typed parse, which is the same
-  additive-only trap this file records for saves; and `schemars` schemas generated from the raw
-  types behind a regenerate-and-diff CI job.
+- **Authoring pipeline: validate, version, manifest, schema** (all four built; only the
+  untyped-layer migration is left). Load is parse-only today - one error per file, first failure
+  wins, a bad pack half-applies - and registration is last-write-wins across async loads, so two
+  mods defining one key resolve nondeterministically. Built: the validator described below, which
+  emits aggregated diagnostics with "did you mean" against the live registries;
+  `ActionSetManifest`, which pins each committed set by content for save pinning; and a JSON
+  Schema generated from the raw types (below). Still to build: asset migration at the untyped
+  (`Value`) layer rather than after typed parse, which is the same additive-only trap this file
+  records for saves.
 - **Hysteresis and perseveration as stock considerations** (decided, unbuilt). The substrate is
   an `ActionHistory` component on the AI entity: a bounded ring of
   `{ ActionId, ContextFingerprint, tick, outcome }`. It is ephemeral - cleared on promotion and
@@ -517,8 +517,28 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   `ActionSet::version` is the one field the manifest needed from the untyped-layer migration; it
   defaults to 1 when absent, so content authored before it existed still loads and still pins.
   
-  Still open: the untyped-layer asset migration, and `schemars` schemas with regenerate-and-diff
-  CI, deferred to its own round because it needs a new dependency.
+  `schema` (feature `schema`, needs `schemars`) derives a JSON Schema from the raw types, so an
+  editor can validate a pack before the loader ever sees it. The derive reads the same serde
+  attributes the loader does, which is what makes the schema describe the file format rather than
+  the Rust struct: `context_fetcher`, `consideration` and `curve` appear under their authored
+  names, `version` is optional with a default of 1, and `params` is an object of free-form
+  `ParamValue`s (untagged, so it reads `"weight": 2.5`). The `params` field needs an explicit
+  `schemars(with = ...)` because it serializes through a custom module that schemars cannot
+  infer through. The checked-in copy is `crates/core/schema/actionset.schema.json`, written by
+  `cargo run -p cranium-core --features schema --example actionset_schema`, and `tests/schema.rs`
+  is the regenerate-and-diff job: it fails when the file and the types disagree, and separately
+  asserts the wire names, so a dropped serde attribute cannot silently rename a field.
+  
+  The output is canonicalised in `schema.rs` rather than taken straight from `schemars`, because
+  the same types do not produce the same bytes in every build: `schemars` emits keys in
+  declaration order when `preserve_order` is on and in sorted order when it is off, and that
+  feature can be switched on by any other crate in the dependency graph through unification. A
+  checked-in artifact that reorders itself depending on unrelated features is not worth having,
+  so every object is written with sorted keys and the tests assert both the determinism and the
+  sort. This is not hypothetical - it was caught by running the schema test under `--all-features`
+  after it passed under `--features schema`.
+  
+  Still open: the untyped-layer asset migration.
 - **Consideration parameters and action identity** (implemented). `ConsiderationData` carries
   `params`, a named `f32` map authored per Action/Consideration pair and handed to the system
   behind a refcounted pointer, so passing it costs a refcount bump rather than a map copy.

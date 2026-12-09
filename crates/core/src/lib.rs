@@ -15,6 +15,8 @@ pub mod ai;
 pub mod actions;
 pub mod actionset;
 pub mod manifest;
+#[cfg(feature = "schema")]
+pub mod schema;
 pub mod action_runtime;
 pub mod action_state;
 pub mod considerations;

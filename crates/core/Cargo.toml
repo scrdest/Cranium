@@ -12,6 +12,7 @@ repository = "https://github.com/scrdest/Cranium"
 bevy = { version = "0.20.1", default-features = false, features = ["bevy_animation", "bevy_curve"]}
 serde = { version = "1.0.219", features = ["derive"], optional = true}
 serde_json = { version = "1.0.141", optional = true}
+schemars = { version = "1.0", default-features = false, features = ["derive"], optional = true }
 
 [dev-dependencies]
 serde_json = "1.0.141"
@@ -30,6 +31,15 @@ actionset_loader = [
     "dep:serde", 
     "bevy/bevy_asset",
     "bevy/serialize",
+]
+
+# Generates a JSON Schema for authored ActionSet content, so an editor can validate a pack
+# before the loader ever sees it. Regenerate with:
+#   cargo run -p cranium-core --features schema --example actionset_schema
+schema = [
+    "dep:schemars",
+    "dep:serde_json",
+    "actionset_loader",
 ]
 
 # Enables saving/loading ReflectMap types
@@ -70,3 +80,10 @@ opt-level = 1
 # Enable a large amount of optimization in the dev profile for dependencies.
 [profile.dev.package."*"]
 opt-level = 3
+
+# The schema generator needs the types to derive `JsonSchema`, which only happens under the
+# `schema` feature, so it is not built otherwise.
+[[example]]
+name = "actionset_schema"
+path = "examples/actionset_schema.rs"
+required-features = ["schema"]
