@@ -263,6 +263,15 @@ pub enum ApiInMsg {
     ListHostActionIds {
         request_key: RequestKey,
     },
+
+    /// Asks for the manifest of committed ActionSets.
+    /// 
+    /// Answered with `ActionSetManifestListed` (carrying the total) followed by one
+    /// `ActionSetManifestEntry` per committed set, so the host can size whatever it is filling in
+    /// before the entries arrive. A world with no ActionSet loader reports a count of zero.
+    RequestActionSetManifest {
+        request_key: RequestKey,
+    },
 }
 
 /// A repr(C) enum of all possible things Cranium will message about externally. 
@@ -355,6 +364,24 @@ pub enum ApiOutMsg {
         host_id: NativeHostIdType,
         action_key: FfiBlob,
         request_key: RequestKey,
+    },
+
+    /// Header for a manifest enumeration: `count` entries follow.
+    ActionSetManifestListed {
+        request_key: RequestKey,
+        count: u64,
+    },
+
+    /// One committed ActionSet. The text fields arrive as payloads the host releases; `pack` is
+    /// a null payload when the ids in the set do not agree on one.
+    ActionSetManifestEntry {
+        index: u64,
+        request_key: RequestKey,
+        action_set: FfiBlob,
+        pack: FfiBlob,
+        version: u32,
+        content_hash: u64,
+        action_count: u32,
     },
 
 }
@@ -498,6 +525,23 @@ pub enum StagedApiOutMsg {
         request_key: RequestKey,
     },
 
+    /// Header for a manifest enumeration: `count` entries follow.
+    ActionSetManifestListed {
+        request_key: RequestKey,
+        count: u64,
+    },
+
+    /// One committed ActionSet, text unbaked. `pack` is `None` when the ids disagree.
+    ActionSetManifestEntry {
+        index: u64,
+        request_key: RequestKey,
+        action_set: Arc<String>,
+        pack: Option<Arc<String>>,
+        version: u32,
+        content_hash: u64,
+        action_count: u32,
+    },
+
 }
 
 impl Into<ApiOutMsg> for StagedApiOutMsg {
@@ -549,6 +593,31 @@ impl Into<ApiOutMsg> for StagedApiOutMsg {
                     request_key,
                 }
             },
+            Self::ActionSetManifestListed { request_key, count } => {
+                ApiOutMsg::ActionSetManifestListed { request_key, count }
+            }
+            Self::ActionSetManifestEntry {
+                index,
+                request_key,
+                action_set,
+                pack,
+                version,
+                content_hash,
+                action_count,
+            } => {
+                ApiOutMsg::ActionSetManifestEntry {
+                    index,
+                    request_key,
+                    action_set: crate::blob::BlobStore::store_text(&action_set).resolve(),
+                    pack: match pack {
+                        Some(value) => crate::blob::BlobStore::store_text(&value).resolve(),
+                        None => FfiBlob::NONE,
+                    },
+                    version,
+                    content_hash,
+                    action_count,
+                }
+            }
             Self::NoActionChosen { host_agent_id, request_key, comment } => {
                 ApiOutMsg::NoActionChosen { 
                     host_agent_id, 
@@ -694,5 +763,37 @@ mod test {
 
         assert!(comment.is_none(), "no comment means a null payload, not a dangling one");
         assert!(format!("{}", baked).contains("Comment: '<none>'"));
+    }
+
+    /// A manifest entry carries its name as a payload the host releases, and an unscoped set
+    /// carries the null payload for its pack rather than a dangling pointer.
+    #[test]
+    fn a_manifest_entry_bakes_its_text_and_nulls_an_absent_pack() {
+        let _guard = test_guard();
+        crate::blob::BlobStore::clear();
+
+        let baked: ApiOutMsg = StagedApiOutMsg::ActionSetManifestEntry {
+            index: 0,
+            request_key: 5,
+            action_set: Arc::new("ruin".to_string()),
+            pack: None,
+            version: 7,
+            content_hash: 0x1234,
+            action_count: 3,
+        }
+        .into();
+
+        let ApiOutMsg::ActionSetManifestEntry {
+            action_set, pack, version, content_hash, action_count, ..
+        } = &baked
+        else {
+            panic!("expected an ActionSetManifestEntry, got {:?}", baked);
+        };
+
+        assert!(action_set.is_text(), "the set name travels as text");
+        assert!(pack.is_none(), "no pack means a null payload, not a dangling one");
+        assert_eq!(*version, 7);
+        assert_eq!(*content_hash, 0x1234);
+        assert_eq!(*action_count, 3);
     }
 }

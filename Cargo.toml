@@ -37,7 +37,7 @@ cranium-api = {version = "0.4.0", path = "crates/cranium_api", optional = false}
 cranium-ffi = {version = "0.4.0", path = "crates/cranium_ffi", optional = false}
 
 [features]
-default = ["logging", "std", "ai_server", "debug", "register_common_types"]
+default = ["logging", "std", "ai_server", "debug", "register_common_types", "hysteresis"]
 
 bevy_dynamic_linking = ["cranium-core/bevy_dynamic_linking"]
 
@@ -91,6 +91,9 @@ logging = [
 ]
 
 # Everything needed to run tests.
+# Passes through to cranium-bevy-plugin: installs the stock anti-thrash and anti-perseveration
+# considerations. On by default; disable via default-features = false if you do not want them.
+hysteresis = ["cranium-bevy-plugin?/hysteresis"]
 testing = [
   "cranium-test-plugin",
   "cranium-bevy-plugin",

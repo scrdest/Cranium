@@ -21,7 +21,7 @@ cranium-actionset-loader = {version = "0.4.0", path = "../actionset_loader", opt
 
 [features]
 traces = ["cranium-core/traces"]
-default = ["std"]
+default = ["std", "hysteresis"]
 
 # Adds plugins needed to operate the AI Server mode of Cranium.
 # 
@@ -36,6 +36,11 @@ include_actionset_loader = [
     "cranium-actionset-loader"
 ]
 
+# Installs `HysteresisPlugin`, which registers the stock anti-thrash and anti-perseveration
+# considerations (`cranium:incumbent_affinity`, `cranium:recency_penalty`) and the tick counter
+# they read. On by default; turn it off if you register those considerations yourself or do not
+# want them in the registry at all.
+hysteresis = []
 logging = ["cranium-core/logging", "cranium-actionset-loader?/logging"]
 
 std = ["cranium-core/std", "cranium-actionset-loader?/std"]

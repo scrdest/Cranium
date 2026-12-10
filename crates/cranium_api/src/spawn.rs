@@ -3,6 +3,13 @@ This Source Code Form is subject to the terms of the Mozilla Public License, v. 
 If a copy of the MPL was not distributed with this file, 
 You can obtain one at https://mozilla.org/MPL/2.0/. 
 */
+#![cfg_attr(not(feature = "logging"), allow(unused_variables))]
+// Several bindings in this module exist only to name things in `logging` diagnostics, so they are
+// unused when logging is compiled out. Silencing the lint here, rather than renaming each binding
+// to `_name`, keeps the diagnostics readable in the build that can actually emit them.
+// The message fields below exist for the same reason, and are dead in the same build.
+#![cfg_attr(not(feature = "logging"), allow(dead_code))]
+
 // Needed in-scope for insert_reflect() call
 use cranium_core::bevy::ecs::reflect::{ReflectCommandExt};
 use cranium_core::bevy::platform::collections::HashMap;

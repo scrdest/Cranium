@@ -18,8 +18,10 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! on a template shared by every AI using it, so a per-AI boost cannot be expressed that way, and
 //! the multiplier would be applied after the intra-template context pruner anyway.
 //! 
-//! The history is ephemeral. It is cleared on tier promotion and after a load, so a reloaded AI
-//! has no incumbent and inherits no unearned preference.
+//! The history is ephemeral, and keeping it that way is up to the host: it is publicly
+//! push-able, so the host that owns dispatch stays the single writer. Core neither attaches the
+//! component nor records into it; a host that wants the buffer emptied on tier promotion or
+//! after a load calls [`ActionHistory::clear`].
 
 use bevy::prelude::*;
 

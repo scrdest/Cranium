@@ -343,3 +343,27 @@ fn hash_consideration(hasher: &mut CanonicalHasher, consideration: &Consideratio
         }
     }
 }
+
+/// Emitted when an ActionSet is pinned into the manifest, or forgotten by it.
+/// 
+/// The manifest is the state; this says only that it moved. A consumer that mirrors the
+/// manifest - a save writer, a debug overlay, the FFI bridge - reacts to this instead of polling,
+/// and decides for itself what the change means for whatever it keeps on disk.
+#[derive(Message, Debug, Clone)]
+pub struct ActionSetManifestChanged {
+    /// The entry as it now stands, or as it stood immediately before it was removed.
+    pub entry: ActionSetManifestEntry,
+
+    /// Which of the two happened.
+    pub change: ManifestChange,
+}
+
+/// How the manifest moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManifestChange {
+    /// A set was validated and pinned, whether or not it replaced an earlier pin.
+    Pinned,
+
+    /// The asset for a set was removed, so its pin was dropped.
+    Forgotten,
+}

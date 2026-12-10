@@ -440,21 +440,27 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   Schema generated from the raw types (below). Still to build: asset migration at the untyped
   (`Value`) layer rather than after typed parse, which is the same additive-only trap this file
   records for saves.
-- **Hysteresis and perseveration as stock considerations** (decided, unbuilt). The substrate is
-  an `ActionHistory` component on the AI entity: a bounded ring of
-  `{ ActionId, ContextFingerprint, tick, outcome }`. It is ephemeral - cleared on promotion and
-  on load, so a reloaded AI has no incumbent and earns no unearned boost - and publicly
-  push-able, so a host that owns dispatch stays the single writer. Two stock considerations read
-  it: `IncumbentAffinity` (1.0 on a context match, `1 - margin` otherwise) for thrash, and
-  `RecencyPenalty` (0.0 on a recent failure of the same Action) for perseveration. Both
+- **Hysteresis and perseveration as stock considerations** (implemented; host-driven). The
+  substrate is an `ActionHistory` component on the AI entity: a bounded ring of
+  `{ ActionId, ContextFingerprint, tick, outcome }`. It is publicly push-able, so a host that
+  owns dispatch stays the single writer: core attaches nothing, records nothing, and leaves
+  clearing to the host, which calls `clear()` on tier promotion and after a load so a reloaded AI
+  has no incumbent and earns no unearned boost. Two stock considerations read it:
+  `incumbent_affinity` (1.0 on a context match, `1 - margin` otherwise) for thrash, and
+  `recency_penalty` (0.0 on a recent failure, and on a completed Action unless it is
+  `repeatable`) for perseveration. Both
   **attenuate inside the fold and never touch `priority`**: priority is a static field on an
   `Arc`-shared template, so a boost is per-template rather than per-AI and is applied after the
   intra-template context pruner (`decision_loop.rs:823` vs `:855`). Windows count Cranium ticks
   (speed-invariant: host speed changes ticks per second, not tick length), and both predicates
   key on the full Action identity - `ActionId` + context - never on the template.
   Implemented in `hysteresis.rs`: the `ActionHistory` component plus `incumbent_affinity` and
-  `recency_penalty`, registered by `HysteresisPlugin` and windowed in Cranium ticks by
-  `HysteresisClock`. The buffer keeps the Context itself rather than a digest, because a
+  `recency_penalty`, registered by `HysteresisPlugin` under `cranium:incumbent_affinity` and
+  `cranium:recency_penalty` and windowed in Cranium ticks by `HysteresisClock`, which the plugin
+  advances in `FixedUpdate`. `CraniumPlugin` installs it when the `hysteresis` feature is on,
+  which it is by default; turn that off to keep the two stock considerations out of the
+  registry. Installing the plugin does not fill the buffer - a host still pushes outcomes.
+  The buffer keeps the Context itself rather than a digest, because a
   `ReflectMap` offers no guaranteed value hash and a key-only hash would conflate two targets
   of the same Action - which is exactly the case hysteresis exists to tell apart.
 
@@ -472,7 +478,7 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   (drain, select, engine, maintain) in a bare `App` and asserts that a focused AI records a
   winner while an unfocused one records nothing.
 
-- **Content validation** (implemented, cross-asset checks still open). `validation.rs` in core
+- **Content validation** (implemented).
   is asset-free and engine-free: `Severity`, stable `DiagnosticCode` strings, `Diagnostic`,
   `ValidationReport`, `did_you_mean` with a length-scaled edit distance, and
   `validate_action_set` over a `ValidationContext` trait, so a host that is not running Bevy
@@ -513,6 +519,16 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   rather than `ActionSetOrigin`, since the origin is derived once per set from the first scoped id
   and cannot show a set that disagrees with itself. `pack_hash` and `fingerprint` fold entries in
   name order, so neither depends on load order.
+  
+  Nothing in the library writes the manifest anywhere: choosing a save format is not a concern
+  of an AI library. What the library does is say when the manifest moved.
+  `ActionSetManifestChanged` is a Bevy `Message` carrying the entry plus whether it was
+  `Pinned` or `Forgotten`, so a save writer mirrors the manifest instead of polling it. Over
+  FFI the same information is a pull, matching the other request-response channels:
+  `ApiInMsg::RequestActionSetManifest` is answered with `ActionSetManifestListed` carrying the
+  total, then one `ActionSetManifestEntry` per set - the same shape as the Action-ID
+  enumeration, so a host can size its array before the entries arrive. A world without the
+  ActionSet loader has no manifest and reports a count of zero.
   
   `ActionSet::version` is the one field the manifest needed from the untyped-layer migration; it
   defaults to 1 when absent, so content authored before it existed still loads and still pins.

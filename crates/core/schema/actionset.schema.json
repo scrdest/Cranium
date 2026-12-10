@@ -1,0 +1,151 @@
+{
+  "$defs": {
+    "ActionId": {
+      "description": "The identity of a single Action definition.\n\n`ActionTemplate::name` is prose for humans and `ActionTemplate::action_key` names the Rust\nhandler that runs the Action; neither can identify a *definition*, so anything that cites an\nAction - a Want, a contract, a save, a history entry - cites this instead.\n\nThe authored form is `pack:action`. An identifier without a separator is legal and lands in\nthe `Unscoped` tier, which keeps ActionSets authored before ids existed loading unchanged.",
+      "type": "string"
+    },
+    "ActionTemplate": {
+      "description": "An ActionTemplate is a 'partial' Action (in the sense of a partial function).\nIt represents an abstract activity an AI may undertake without a specific target.\n\nFor example, OpenDoor is an ActionTemplate - it becomes an Action when we specify \nWHICH door to open, which we'll refer to by the quasi-generic syntax `OpenDoor<SomeDoor>`. \n\nThe square-bracketed value(s) are what the library calls an ActionContext.\n\nIn total, an ActionTemplate is: \n1) a String key identifying the Action executor e.g. 'OpenDoorHandler'.\n2) a String key identifying a System that returns possible Contexts (e.g. 'GetAdjacentDoors').\n3) a sequence of Consideration System String keys that will be used to score all of these (e.g. ['DistanceToPawn']).\n4) a Priority multiplier for the final score to make certain activities intrinsically higher priority (e.g. 1.5).",
+      "properties": {
+        "action_key": {
+          "type": "string"
+        },
+        "considerations": {
+          "items": {
+            "$ref": "#/$defs/ConsiderationData"
+          },
+          "type": "array"
+        },
+        "context_fetcher": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/ActionId",
+          "default": "",
+          "description": "Pack-qualified identity of this Action, e.g. `ruin:burn_mill`.\n\n`name` is prose for humans and `action_key` names the Rust handler, so neither identifies\na *definition* of an Action; this is the handle anything that cites one uses. Authored ids\nare validated at load, and an ActionSet that predates ids derives its own from the name\nvia [`ActionId::from_name`](crate::identifiers::ActionId::from_name)."
+        },
+        "lod_max": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lod_min": {
+          "format": "uint8",
+          "maximum": 255,
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "Human-readable identifier of the Action; as a general rule, should be",
+          "type": "string"
+        },
+        "priority": {
+          "format": "float",
+          "type": "number"
+        },
+        "single_valued_context": {
+          "default": false,
+          "description": "Declares that this Action's Context carries a single value, so consumers may take a cheaper \nsingle-value path for it instead of walking a keyed map.\n\nThis is an OPT-IN assertion, not an inference: it is the Action author saying \"this context \nhas exactly one slot, and I accept the cheaper representation\". Consumers that honour it take \nresponsibility for the claim, much like an opt-in compiler flag. Cranium never trusts it \nblindly — if the declaration does not hold at encode time (several slots, a dropped slot, a \nvalue with no faithful text form) it falls back to the full keyed representation and flags \nthe mismatch rather than emitting a misleading payload.\n\nDefaults to `false`, so existing ActionSets are unaffected and `Multi` stays the default.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "context_fetcher",
+        "considerations",
+        "priority",
+        "action_key"
+      ],
+      "type": "object"
+    },
+    "ConsiderationData": {
+      "properties": {
+        "consideration": {
+          "type": "string"
+        },
+        "curve": {
+          "type": "string"
+        },
+        "max": {
+          "format": "float",
+          "type": "number"
+        },
+        "min": {
+          "format": "float",
+          "type": "number"
+        },
+        "params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ParamValue"
+          },
+          "default": {},
+          "description": "Parameters this Action passes to the Consideration, keyed by name.",
+          "type": "object"
+        }
+      },
+      "required": [
+        "consideration",
+        "curve",
+        "min",
+        "max"
+      ],
+      "type": "object"
+    },
+    "ParamValue": {
+      "anyOf": [
+        {
+          "description": "A whole number: a tick count, a repeat limit, a threshold.",
+          "format": "int64",
+          "type": "integer"
+        },
+        {
+          "description": "A number with a fraction: a margin, a multiplier, a weight.",
+          "format": "float",
+          "type": "number"
+        },
+        {
+          "description": "A flag.",
+          "type": "boolean"
+        },
+        {
+          "description": "Free text: a curve key, a tag, an identifier the pack owns.",
+          "type": "string"
+        }
+      ],
+      "description": "A value an Action can pass to one of its Considerations.\n\nDeliberately a small, closed set rather than a reflection map: these are authored by hand\nin ActionSet files, so every variant has to be expressible as a bare JSON literal, and a\nConsideration reading one has to know what it is asking for.\n\nUntagged on the wire, so a parameter reads as `\"weight\": 2.5` rather than\n`\"weight\": {\"Float\": 2.5}`. Declaration order carries meaning: a bare `3` matches `Int`\nbefore `Float` is tried, which is what keeps an authored tick count an integer."
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "This is the purely technical bridge between a SerDe-friendly storage format\nand the more efficient runtime representation (using fat pointers etc.)\n\nThis *is* the storage shape, so it derives plain `Serialize`/`Deserialize`. The\n`serde(from/into)` conversion belongs on [`ActionSet`], which is what the loaders hand out;\nrepeating it here would make these derives call themselves, and a self-referential\n`Deserialize` is an infinite recursion rather than a compile error.\n\nThe wire name is `ActionSet`, not `ActionSetRaw`: this type is an implementation detail of the\nconversion, and RON checks struct names against what the deserializer was asked for - so an\nActionSet written to a RON file has to read back as one.",
+  "properties": {
+    "actions": {
+      "items": {
+        "$ref": "#/$defs/ActionTemplate"
+      },
+      "type": "array"
+    },
+    "name": {
+      "type": "string"
+    },
+    "version": {
+      "default": 1,
+      "description": "Content revision, declared by the pack.\n\nAbsent means [`DEFAULT_ACTION_SET_VERSION`], so an ActionSet authored before the field\nexisted still loads - and is still pinned, at revision 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "name",
+    "actions"
+  ],
+  "title": "ActionSet",
+  "type": "object"
+}

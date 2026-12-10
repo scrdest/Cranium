@@ -3,6 +3,11 @@ This Source Code Form is subject to the terms of the Mozilla Public License, v. 
 If a copy of the MPL was not distributed with this file, 
 You can obtain one at https://mozilla.org/MPL/2.0/. 
 */
+#![cfg_attr(not(feature = "logging"), allow(unused_variables))]
+// Several bindings in this module exist only to name things in `logging` diagnostics, so they are
+// unused when logging is compiled out. Silencing the lint here, rather than renaming each binding
+// to `_name`, keeps the diagnostics readable in the build that can actually emit them.
+
 use alloc::vec::Vec;
 use core::time::Duration;
 
@@ -15,6 +20,7 @@ use cranium_core::bevy::log;
 use cranium_core::ai::AIController;
 use cranium_core::actions::ActionKey;
 use cranium_core::events::{AiActionPickedEvent, AiDecisionRequestedMessage, NoDecisionMessage};
+use cranium_core::manifest::{ActionSetManifest, ActionSetManifestEntry};
 use cranium_core::smart_object::SmartObjects;
 use crossbeam_channel;
 use cranium_ffi::{ApiInMsg, ApiStatus, EntityOperation, HostIdType, HostMapped, NativeHostIdType, RequestKey, StagedApiOutMsg};
@@ -303,6 +309,40 @@ fn list_host_action_ids(
     }
 }
 
+/// Answers a manifest enumeration: the total first, so the host can size its array, then one
+/// entry per committed ActionSet.
+/// 
+/// A world without the ActionSet loader has no manifest resource and reports a count of zero: the
+/// manifest describes what was loaded, so nothing-loaded and no-such-machinery are the same answer
+/// to the question being asked.
+fn list_action_set_manifest(
+    manifest: Option<&ActionSetManifest>,
+    request_key: RequestKey,
+    message_queue: &mut MessageWriter<QueuedApiOutMessage>,
+) {
+    let entries: &[ActionSetManifestEntry] = match manifest {
+        Some(manifest) => manifest.entries(),
+        None => &[],
+    };
+
+    message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::ActionSetManifestListed {
+        request_key,
+        count: entries.len() as u64,
+    }));
+
+    for (index, entry) in entries.iter().enumerate() {
+        message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::ActionSetManifestEntry {
+            index: index as u64,
+            request_key,
+            action_set: Arc::new(entry.action_set.clone()),
+            pack: entry.pack.clone().map(Arc::new),
+            version: entry.version,
+            content_hash: entry.content_hash,
+            action_count: entry.action_count,
+        }));
+    }
+}
+
 /// A System that handles receiving and applying updates from the user application to the Cranium app.
 pub(crate) fn process_input_messages(
     in_channel: ResMut<ApiInputChannel>, 
@@ -312,6 +352,8 @@ pub(crate) fn process_input_messages(
     mut removal_rq_writer: MessageWriter<HostEntityRequestRemovalMessage<NativeHostIdType>>,
     mut upsert_rq_writer: MessageWriter<spawn::HostSpawnRequestMsg<NativeHostIdType>>,
     mut ffi_settings: ResMut<ContextFfiSettings>,
+    // Optional: only a world that ran the ActionSet loader has a manifest to report.
+    action_set_manifest: Option<Res<ActionSetManifest>>,
     // Optional because the map is only inserted for the host-ID type the plugin was declared with,
     // and the inbound channel is always `NativeHostIdType`. An app that declared a custom host-ID
     // type therefore has no map here - and would have had no ActionChosen output to fill anyway.
@@ -391,6 +433,14 @@ pub(crate) fn process_input_messages(
 
             ApiInMsg::ListHostActionIds { request_key } => {
                 list_host_action_ids(host_action_ids.as_deref(), request_key, &mut message_queue);
+            },
+
+            ApiInMsg::RequestActionSetManifest { request_key } => {
+                list_action_set_manifest(
+                    action_set_manifest.as_deref(),
+                    request_key,
+                    &mut message_queue,
+                );
             },
 
             ApiInMsg::Ping => {

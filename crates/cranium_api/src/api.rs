@@ -313,6 +313,15 @@ pub fn list_host_actions(request_key: RequestKey) -> ApiStatus {
     channels::send_inbound(ApiInMsg::ListHostActionIds { request_key })
 }
 
+/// Asks for the manifest of committed ActionSets.
+/// 
+/// Answered with `ApiOutMsg::ActionSetManifestListed` (carrying the total) followed by that many
+/// `ActionSetManifestEntry` messages. The manifest describes what the loader committed, so a
+/// world without the ActionSet loader answers with a count of zero.
+pub fn request_action_set_manifest(request_key: RequestKey) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::RequestActionSetManifest { request_key })
+}
+
 pub fn request_decision<I: Into<NativeHostIdType>>(host_id: I, request_key: RequestKey) -> ApiStatus {
     // As a UX convenience, querying AIs is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);

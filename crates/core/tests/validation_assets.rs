@@ -19,7 +19,9 @@ use cranium_core::context_fetchers::{
     ContextFetcherOutputs,
 };
 use cranium_core::smart_object::ActionSetStore;
-use cranium_core::manifest::{content_hash, ActionSetManifest};
+use cranium_core::manifest::{
+    content_hash, ActionSetManifest, ActionSetManifestChanged, ManifestChange,
+};
 use cranium_core::types::CraniumList;
 use cranium_core::validation::{
     validate_action_set, ClaimKind, DiagnosticCode,
@@ -48,6 +50,19 @@ fn action_set(name: &str, fetcher: &str, action: &str) -> ActionSet {
     )
 }
 
+/// The manifest messages the validator emitted, in order.
+#[derive(Resource, Default)]
+struct SeenManifestChanges(Vec<ActionSetManifestChanged>);
+
+fn collect_manifest_changes(
+    mut reader: MessageReader<ActionSetManifestChanged>,
+    mut seen: ResMut<SeenManifestChanges>,
+) {
+    for change in reader.read() {
+        seen.0.push(change.clone());
+    }
+}
+
 /// An app that runs the validator over ActionSets handed to it.
 fn harness() -> App {
     let mut app = App::new();
@@ -55,12 +70,17 @@ fn harness() -> App {
     app.register_context_fetcher(targets, "test::Targets");
 
     app.add_message::<AssetEvent<ActionSet>>()
+        .add_message::<ActionSetManifestChanged>()
         .init_resource::<Assets<ActionSet>>()
         .init_resource::<ActionSetStore>()
         .init_resource::<ValidationReports>()
         .init_resource::<ActionSetManifest>()
         .init_resource::<ConsiderationKeyToSystemMap>()
-        .add_systems(Update, validate_loaded_action_sets);
+        .init_resource::<SeenManifestChanges>()
+        .add_systems(
+            Update,
+            (validate_loaded_action_sets, collect_manifest_changes).chain(),
+        );
 
     app
 }
@@ -245,4 +265,37 @@ fn the_pin_records_the_version_the_content_declares() {
 
     let manifest = app.world().resource::<ActionSetManifest>();
     assert_eq!(manifest.get("ruin").expect("a pinned entry").version, 7);
+}
+
+/// A consumer mirroring the manifest needs to know a pin happened, and what it pinned.
+#[test]
+fn committing_announces_a_pinned_change() {
+    let mut app = harness();
+
+    deliver(&mut app, action_set("ruin", "test::Targets", "ruin:burn_mill"));
+
+    let seen = app.world().resource::<SeenManifestChanges>();
+    assert_eq!(seen.0.len(), 1, "one commit, one announcement");
+
+    assert_eq!(seen.0[0].change, ManifestChange::Pinned);
+    assert_eq!(seen.0[0].entry.action_set, "ruin");
+    assert_eq!(seen.0[0].entry.action_count, 1);
+}
+
+/// The forgotten message carries the entry as it stood, so a consumer can un-write it.
+#[test]
+fn removing_the_asset_announces_a_forgotten_change() {
+    let mut app = harness();
+
+    let id = deliver(&mut app, action_set("ruin", "test::Targets", "ruin:burn_mill"));
+
+    app.world_mut().write_message(AssetEvent::Removed { id });
+    app.update();
+
+    let seen = app.world().resource::<SeenManifestChanges>();
+    assert_eq!(seen.0.len(), 2, "a pin and then a forget");
+
+    assert_eq!(seen.0[1].change, ManifestChange::Forgotten);
+    assert_eq!(seen.0[1].entry.action_set, "ruin");
+    assert_eq!(seen.0[1].entry.action_count, 1, "the entry survives the removal");
 }

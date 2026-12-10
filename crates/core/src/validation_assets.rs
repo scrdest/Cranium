@@ -24,7 +24,9 @@ use crate::identifiers::{
     ConsiderationIdentifier, ContextFetcherIdentifier, CurveIdentifier,
 };
 use crate::smart_object::ActionSetStore;
-use crate::manifest::{manifest_entry_for, ActionSetManifest};
+use crate::manifest::{
+    manifest_entry_for, ActionSetManifest, ActionSetManifestChanged, ManifestChange,
+};
 use crate::types::CraniumKvMap;
 use crate::validation::
     {validate_action_set, validate_claims, ClaimKind, ClaimLedger, ValidationContext, ValidationReport};
@@ -159,6 +161,7 @@ pub fn validate_loaded_action_sets(
     mut store: ResMut<ActionSetStore>,
     mut reports: ResMut<ValidationReports>,
     mut manifest: ResMut<ActionSetManifest>,
+    mut manifest_changes: MessageWriter<ActionSetManifestChanged>,
     fetchers: Res<ContextFetcherKeyToSystemMap>,
     considerations: Res<ConsiderationKeyToSystemMap>,
     curves: Option<Res<UtilityCurveRegistry>>,
@@ -203,7 +206,13 @@ pub fn validate_loaded_action_sets(
 
                         // Pinned from what passed, not from what arrived: a rejected reload leaves
                         // the identity of the content that is actually running untouched.
-                        manifest.set(manifest_entry_for(set));
+                        let entry = manifest_entry_for(set);
+                        manifest.set(entry.clone());
+
+                        manifest_changes.write(ActionSetManifestChanged {
+                            change: ManifestChange::Pinned,
+                            entry,
+                        });
                     } 
                     else if let Some(committed) = store.map_by_name.get(&name) {
                         // The rejected version must not release keys the committed one still owns.
@@ -227,6 +236,15 @@ pub fn validate_loaded_action_sets(
 
             AssetEvent::Removed { id } => {
                 if let Some(name) = reports.handles.remove(id) {
+                    // Captured before the removal, so the message says what the pin stood
+                    // for: a consumer that mirrors the manifest needs the entry it is dropping.
+                    if let Some(entry) = manifest.get(&name).cloned() {
+                        manifest_changes.write(ActionSetManifestChanged {
+                            change: ManifestChange::Forgotten,
+                            entry,
+                        });
+                    }
+
                     store.map_by_name.remove(&name);
                     manifest.remove(&name);
                     reports.ledger.release(&name);

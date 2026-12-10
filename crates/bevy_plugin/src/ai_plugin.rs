@@ -238,6 +238,7 @@ impl Plugin for CraniumPlugin {
         #[cfg(feature = "include_actionset_loader")]
         app.init_resource::<cranium_core::validation_assets::ValidationReports>()
             .init_resource::<cranium_core::manifest::ActionSetManifest>()
+            .add_message::<cranium_core::manifest::ActionSetManifestChanged>()
             .add_systems(
                 Update,
                 cranium_core::validation_assets::validate_loaded_action_sets,
@@ -258,6 +259,11 @@ impl Plugin for CraniumPlugin {
                 RemotePlugin::default(), 
             ));
         }
+
+        // The stock considerations arrive registered, but with no history to read: a host that
+        // wants them feeds `ActionHistory` itself (see `hysteresis.rs`).
+        #[cfg(feature = "hysteresis")]
+        app.add_plugins(cranium_core::hysteresis::HysteresisPlugin);
 
         app
         .add_plugins((
