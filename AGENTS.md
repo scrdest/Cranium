@@ -340,12 +340,18 @@ Verified observations — treat as the "don't step here" list:
    beforehand leaves the World looking stale the instant the refresh ends - and every app then pays
    a second full pass on its first fixed tick. `crates/core/tests/registry_reinit.rs` pins both
    halves.
-9. **Root feature flags don't forward to sub-crates.** `cranium`'s `bevy_plugin` feature
-   enables `cranium-bevy-plugin` but not its `logging`/`std`/`nostd_support`; and
-   `cranium-bevy-plugin` depends on `cranium-core` with **default features on**, so the
-   `no_std` story leaks here. Also, root `ai_server` doesn't enable
-   `cranium-bevy-plugin/ai_server`, which makes the `RemotePlugin` branch in `ai_plugin.rs`
-   look unreachable from the umbrella crate — verify before relying on it.
+9. **Feature forwarding from the umbrella is per-flag, not automatic.** A root feature names
+   the sub-crate flag it wants; `cranium-bevy-plugin` gets `logging`, `std`, `nostd_support`,
+   `ai_server`, `hysteresis`, `traces` and the format passthroughs that way, and `ai_server`
+   does reach `cranium-bevy-plugin/ai_server`, so the `RemotePlugin` branch in `ai_plugin.rs`
+   is reachable from the umbrella crate. What is still uneven:
+   
+   - `cranium-bevy-plugin` is depended on with **default features on**, so its `std` is always
+     selected even when the umbrella asks for `nostd_support`; the `no_std` story leaks here.
+   - The root **dev**-dependency forces `cranium-core/nostd_support`, and `types.rs` lets
+     `nostd_support` win over `std` when both are on, so `cargo test --workspace` exercises the
+     `no_std` aliases while single-crate runs exercise the `std` ones. The two lanes do not
+     test the same code.
 10. **`_localdocs/` is gitignored** — journal entries will not appear in PRs. Don't put
     anything load-bearing there; put it in `README`/`GLOSSARY`/this file instead.
 11. `file_reference.txt` in `_localdocs` is stale (describes `arg_values.rs`,
@@ -470,7 +476,8 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   never evict a scored runner-up), `TraceFocus` (AI mandatory, inclusion sets, decision
   budget) and `DecisionTraces`, the stash. Recording covers the winner, displaced candidates,
   cuts and ceiling skips, plus per-decision counters; `Template` granularity collapses targets
-  from real visit counts. The `traces` feature decides whether the plugin creates the stash at
+  from real visit counts. The plugin's `traces` feature - reachable from the umbrella as
+  `traces`, and implied by `debug` - decides whether the plugin creates the stash at
   all - no resource means the decision loop has nothing to write to and skips the whole path.
   
   
@@ -478,7 +485,7 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   (drain, select, engine, maintain) in a bare `App` and asserts that a focused AI records a
   winner while an unfocused one records nothing.
 
-- **Content validation** (implemented).
+- **Content validation** (implemented). `validation.rs`
   is asset-free and engine-free: `Severity`, stable `DiagnosticCode` strings, `Diagnostic`,
   `ValidationReport`, `did_you_mean` with a length-scaled edit distance, and
   `validate_action_set` over a `ValidationContext` trait, so a host that is not running Bevy

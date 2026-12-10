@@ -41,7 +41,14 @@ default = ["logging", "std", "ai_server", "debug", "register_common_types", "hys
 
 bevy_dynamic_linking = ["cranium-core/bevy_dynamic_linking"]
 
-debug = ["cranium-core/debug"]
+# Keys ReflectMaps by the user-defined NAME instead of the typepath. See cranium-core's
+# `reflectmap_keys_by_name_const` for what that buys and what it risks.
+reflectmap_keys_by_name_const = ["cranium-core/reflectmap_keys_by_name_const"]
+
+# `cranium-core/debug` compiles the trace vocabulary and the recording paths. The plugin's own
+# `traces` feature is what creates the `DecisionTraces` stash those paths write into, so the
+# two travel together: otherwise recording is compiled in with nowhere to record to.
+debug = ["cranium-core/debug", "traces"]
 
 std = [
   "cranium-core/std",
@@ -87,13 +94,17 @@ bevy_native = [
 
 logging = [
   "cranium-core/logging",
-  "cranium-actionset-loader?/logging"
+  "cranium-actionset-loader?/logging",
+  "cranium-bevy-plugin?/logging"
 ]
 
 # Everything needed to run tests.
 # Passes through to cranium-bevy-plugin: installs the stock anti-thrash and anti-perseveration
 # considerations. On by default; disable via default-features = false if you do not want them.
 hysteresis = ["cranium-bevy-plugin?/hysteresis"]
+# Score traces: the `DecisionTraces` stash the decision loop records into. `debug` implies it.
+traces = ["cranium-bevy-plugin?/traces"]
+
 testing = [
   "cranium-test-plugin",
   "cranium-bevy-plugin",

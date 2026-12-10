@@ -37,9 +37,6 @@ std = ["cranium-core/std"]
 debug = ["cranium-core/debug"]
 
 nostd_support = []
-
-web = []
-
 register_common_types = []
 
 logging = ["cranium-core/logging"]
