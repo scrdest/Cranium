@@ -486,7 +486,33 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   (drain, select, engine, maintain) in a bare `App` and asserts that a focused AI records a
   winner while an unfocused one records nothing.
 
-- **Memory** (data structure implemented, no systems wired yet). `memories.rs`: a `ReflectMap`
+- **Time** (`clock.rs`). One clock for the whole library: `CraniumClock`, installed and
+  advanced by `CraniumClockPlugin`, once per `FixedUpdate` in `CraniumSet::Preflights`.
+  Everything that expires, remembers or forgets measures in ticks; hysteresis and memories
+  both read this one resource, so there is no second counter to drift against it.
+  
+  Installation is `CraniumPlugin` business only. Subsystems call `init_resource::<CraniumClock>()`
+  and otherwise assume the clock exists: a leaf plugin that installed the clock plugin itself
+  would fight a host that supplies its own, and `CraniumClockPlugin` cannot dedupe on the host
+  behalf because Bevy only tolerates a duplicate plugin - it builds it again. (So the plugin
+  also keeps a private `ClockInstalled` marker and returns early; without it a second build
+  adds a second advance system and the tick rate doubles.)
+  
+  Ticks are the storage unit because an integer deadline survives a save exactly and a
+  decision has to be reproducible. Hosts usually think in seconds: `seconds()` and
+  `tick_at_seconds()` convert, `snap_to_tick()` and `snap_to_seconds()` move Cranium time to a
+  host reading. Snapping is *absolute* on purpose - deadlines are ticks, so a host that
+  restores the clock from the same save as its memories gets deadlines that mean exactly what
+  they meant when written. That is the save/load story: persist `tick()` with the memories,
+  `snap_to_tick()` on load, and everything ages correctly from there.
+  
+  `seconds_per_tick` says what a tick is *worth*, and is safe to change at runtime: `seconds()`
+  is derived rather than accumulated, so a new ratio re-reads elapsed time and moves no stored
+  deadline. That gives two alignment tools: how often ticks elapse (driving the fixed schedule -
+  `Time<Virtual>` relative speed - which is what game speed looks like in here), and the ratio
+  or a snap for a one-off correction. A host whose own clock runs at a different rate sets the
+  ratio once instead of snapping every frame; snaps stay for loads, time skips and debug.
+- **Memory** (implemented: data structure, plugin, sweep pass, persistence).
   plus expiry. Each belief carries an absolute `MemoryDeadline`; writers pass a `MemoryTtl`
   because ticks are the readable unit, so what is stored means the same thing after a reload.
   Every read takes the current `MemoryTick` and treats an expired belief as absent without
@@ -504,6 +530,19 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   made on. `MemoryList` is the single alias to change if a small-vector is ever wanted. 20
   unit tests pin the expiry boundaries, per-entry deadlines, hive precedence and fall-through,
   and sweeping.
+  
+  The ECS half is `MemoryPlugin`: the shared `clock.rs` tick, a sweep
+  pass on `MemorySweepInterval` (default 30 ticks, 0 disables), and a `MemorySlotRegistry`
+  holding one sweep closure per registered slot type - sweeping is per marker because the map
+  stores type-erased values, so something has to name `M` to read a deadline out of it.
+  `register_memory_slot::<M>()` is the single call that makes a slot type work end to end
+  (marker, concrete type and sweeper); the plugin itself registers nothing, so an app that
+  never calls it pays nothing. `CraniumPlugin` installs `MemoryPlugin` unconditionally.
+  Persistence is `Memory::save`/`Memory::load` over the existing `capture_map`/`rehydrate_map`:
+  deadlines travel inside the values, so a restored belief keeps its expiry, and the hivemind
+  link is deliberately not saved - it is re-established by the host when a group is restored.
+  `crates/core/tests/memory_plugin.rs` pins the clock rate, the sweep interval, the disabled
+  case, and a JSON round trip that keeps per-entry deadlines and provenance.
 
 - **Content validation** (implemented). `validation.rs`
   is asset-free and engine-free: `Severity`, stable `DiagnosticCode` strings, `Diagnostic`,

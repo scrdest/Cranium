@@ -265,6 +265,14 @@ impl Plugin for CraniumPlugin {
         #[cfg(feature = "hysteresis")]
         app.add_plugins(cranium_core::hysteresis::HysteresisPlugin);
 
+        // Cranium time is core, so it is installed once here: memories and hysteresis only
+        // assume it exists, and a host that drives its own clock can leave this out.
+        app.add_plugins(cranium_core::clock::CraniumClockPlugin);
+
+        // Memory is core functionality rather than an optional backend: the sweep pass is
+        // cheap, and an app that registers no slot types pays nothing for it.
+        app.add_plugins(cranium_core::memories::MemoryPlugin);
+
         app
         .add_plugins((
             actions::ActionHandlerPlugin,

@@ -271,6 +271,21 @@ impl ReflectMap {
         before - self.entries.len()
     }
 
+    /// Every key stored under this marker, with no regard for what the values are.
+    ///
+    /// A sweep has to enumerate what is there before it can decide about it one entry at a
+    /// time, and the map is type-erased, so the caller names the marker and gets the keys back.
+    pub fn keys<M: ReflectMapTypeMarker>(&self) -> Vec<ReflectMapKey> {
+        let key_id = cfg_select! {
+            feature = "reflectmap_keys_by_name_const" => { M::NAME },            _ => Type::of::<M>().path()
+        };
+        self.entries
+            .keys()
+            .filter(|(marker, _)| *marker == key_id)
+            .map(|(_, key)| key.clone())
+            .collect()
+    }
+
     /// Returns the length of the underlying map. 
     /// See [`HashMap::len()`] for details.
     pub fn len(&self) -> usize { self.entries.len() }

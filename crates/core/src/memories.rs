@@ -41,7 +41,20 @@ use bevy::reflect::Reflect;
 
 use crate::reflectmap::{ReflectMap, ReflectMapTypeMarker};
 use crate::thread_safe_wrapper::{ThreadSafeRef, ThreadSafeWeak};
-use crate::types::{CraniumList, CraniumRwLock, ReflectMapKey};
+use crate::types::{CraniumKvMap, CraniumList, CraniumRwLock, ReflectMapKey};
+
+use crate::clock::CraniumClock;
+
+#[cfg(feature = "reflectmap_persistence")]
+use bevy::reflect::TypeRegistry;
+#[cfg(feature = "reflectmap_persistence")]
+use crate::reflectmap::persistence::capture::{capture_map, CaptureError};
+#[cfg(feature = "reflectmap_persistence")]
+use crate::reflectmap::persistence::rehydrate::{rehydrate_map, RehydrateReport};
+#[cfg(feature = "reflectmap_persistence")]
+use crate::reflectmap::persistence::{ReflectMapSave, ReflectMapStorageValue};
+#[cfg(feature = "reflectmap_persistence")]
+use crate::reflectmap::registry::ReflectMapMarkerRegistry;
 
 // Swapping this alias for a small-vector or a fixed-capacity array is a one-line change: every
 // list in this module goes through it. A slot holds a handful of entries in practice, so the
@@ -317,6 +330,16 @@ impl Memory {
         self.len() == 0
     }
 
+    /// Every key stored under this slot type, expired entries included.
+    ///
+    /// A sweep has to enumerate the slots before deciding about them one at a time.
+    pub fn keys<M: MemorySlotMarker>(&self) -> MemoryList<ReflectMapKey> {
+        match self.inner.slots.read() {
+            Ok(map) => map.keys::<M>(),
+            Err(_) => MemoryList::new(),
+        }
+    }
+
     // ------------------------------------------------------------------ writes
 
     /// Writes a whole slot, replacing whatever was there, and returns the old contents.
@@ -505,7 +528,7 @@ impl Memory {
     }
 }
 
-use bevy::reflect::{FromReflect, GetTypeRegistration, TypePath};
+use bevy::reflect::{FromReflect, GetTypeRegistration, TypePath, Typed};
 
 /// A marker whose slot holds [`MemorySlot<M::Base>`].
 ///
@@ -527,7 +550,15 @@ use bevy::reflect::{FromReflect, GetTypeRegistration, TypePath};
 /// ```
 pub trait MemorySlotMarker: ReflectMapTypeMarker<Value = MemorySlot<Self::Base>> {
     /// What one entry of this slot believes.
-    type Base: Reflect + FromReflect + Clone + Send + Sync + GetTypeRegistration + TypePath + 'static;
+    type Base: Reflect
+        + FromReflect
+        + Clone
+        + Send
+        + Sync
+        + GetTypeRegistration
+        + TypePath
+        + Typed
+        + 'static;
 }
 
 #[cfg(test)]
@@ -859,5 +890,204 @@ mod tests {
             None,
             "and the clock runs on it like any other"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The ECS side: a clock, a sweep pass, and the registry of what the pass knows how to sweep.
+// ---------------------------------------------------------------------------------------------
+
+/// How often the sweep pass runs, in Cranium ticks.
+///
+/// Reads already treat an expired belief as absent, so sweeping is housekeeping rather than
+/// correctness: it reclaims what nobody is going to read again. Zero disables the pass, for a
+/// host that would rather sweep on its own schedule.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySweepInterval(pub u64);
+
+impl Default for MemorySweepInterval {
+    fn default() -> Self {
+        Self(30)
+    }
+}
+
+/// What one registered sweep does to one memory: drops expired slots, reports how many went.
+type SlotSweeper = Box<dyn Fn(&Memory, MemoryTick) -> usize + Send + Sync>;
+
+/// The slot types this app knows how to sweep.
+///
+/// Sweeping is per marker type because the map stores type-erased values - something has to name
+/// `M` to read a deadline out of it. This resource is that something: one closure per registered
+/// slot type, and the sweep pass runs them all over every memory.
+#[derive(Resource, Default)]
+pub struct MemorySlotRegistry {
+    sweepers: CraniumKvMap<&'static str, SlotSweeper>,
+}
+
+impl MemorySlotRegistry {
+    /// Teaches the sweep pass about one slot type.
+    pub fn register<M: MemorySlotMarker>(&mut self) {
+        self.sweepers.insert(M::NAME, Box::new(sweep_one_marker::<M>));
+    }
+
+    /// How many slot types are registered.
+    pub fn len(&self) -> usize {
+        self.sweepers.len()
+    }
+
+    /// True when nothing is registered, so the sweep pass has nothing to do.
+    pub fn is_empty(&self) -> bool {
+        self.sweepers.is_empty()
+    }
+
+    /// Sweeps one memory with every registered slot type, returning how many slots went.
+    ///
+    /// Public so a host can sweep on its own schedule without going through the pass.
+    pub fn sweep(&self, memory: &Memory, now: MemoryTick) -> usize {
+        self.sweepers
+            .values()
+            .map(|sweeper| sweeper(memory, now))
+            .sum()
+    }
+}
+
+fn sweep_one_marker<M: MemorySlotMarker>(memory: &Memory, now: MemoryTick) -> usize {
+    let mut dropped = 0;
+
+    for key in memory.keys::<M>() {
+        if memory.sweep_slot::<M>(key, now) {
+            dropped += 1;
+        }
+    }
+
+    dropped
+}
+
+/// Drops expired slots from every [`MemoryComponent`], on the interval.
+fn sweep_memories(
+    clock: Res<CraniumClock>,
+    interval: Res<MemorySweepInterval>,
+    registry: Res<MemorySlotRegistry>,
+    memories: Query<&MemoryComponent>,
+) {
+    if interval.0 == 0 || registry.is_empty() {
+        return;
+    }
+
+    let now = MemoryTick(clock.tick());
+    if now.0 % interval.0 != 0 {
+        return;
+    }
+
+    for component in memories.iter() {
+        registry.sweep(&component.0, now);
+    }
+}
+
+/// Gives the app a sweep interval and a sweep pass.
+///
+/// The clock is [`CraniumClock`], installed and advanced by
+/// [`crate::clock::CraniumClockPlugin`]; this plugin only makes sure the resource exists, so a
+/// host that drives Cranium time itself is not fought by a second advance system. The sweep
+/// pass is order-insensitive for the same reason: a read already treats an expired belief as
+/// absent, so sweeping one tick earlier or later changes nothing.
+///
+/// The plugin does not put a [`MemoryComponent`] on anything: which entities have memories is
+/// the host business. It also does not register any slot types - that is
+/// [`RegisterMemorySlot::register_memory_slot`] - so an app with no registrations sweeps
+/// nothing and costs nothing.
+pub struct MemoryPlugin;
+
+impl Plugin for MemoryPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<CraniumClock>()
+            .init_resource::<MemorySweepInterval>()
+            .init_resource::<MemorySlotRegistry>()
+            .add_systems(
+                FixedUpdate,
+                sweep_memories.in_set(crate::schedule::CraniumSet::Preflights),
+            );
+    }
+}
+
+/// App extension for the slot types an app uses.
+pub trait RegisterMemorySlot {
+    /// Registers a slot type for sweeping, persistence and reflection.
+    ///
+    /// One call makes a [`MemorySlot`] type work end to end: it registers the marker, so capture
+    /// and rehydration recognise it; the concrete slot type, so rehydration can rebuild it; and
+    /// the sweeper, so expired entries are eventually reclaimed.
+    fn register_memory_slot<M: MemorySlotMarker>(&mut self) -> &mut Self;
+}
+
+impl RegisterMemorySlot for App {
+    fn register_memory_slot<M: MemorySlotMarker>(&mut self) -> &mut Self {
+        use crate::reflectmap::registry::RegisterReflectMapMarker;
+
+        self.register_type::<M::Value>();
+        self.register_map_marker::<M>();
+        self.world_mut()
+            .get_resource_or_init::<MemorySlotRegistry>()
+            .register::<M>();
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(feature = "reflectmap_persistence")]
+impl Memory {
+    /// A copy of the slots exactly as stored, expired beliefs included.
+    pub fn snapshot(&self) -> ReflectMap {
+        match self.inner.slots.read() {
+            Ok(map) => map.clone(),
+            Err(_) => ReflectMap::default(),
+        }
+    }
+
+    /// Replaces every slot with the provided contents.
+    ///
+    /// The hive link survives: restoring one agent's beliefs should not silently detach it from
+    /// its squad.
+    pub fn restore(&self, slots: ReflectMap) {
+        if let Ok(mut map) = self.inner.slots.write() {
+            *map = slots;
+        }
+    }
+
+    /// Captures the slots into a serialisable snapshot.
+    ///
+    /// Deadlines travel inside the values, so a restored memory is believed for the same length
+    /// of time - measured in Cranium ticks, not in wall clock. A belief that outlived its ticks
+    /// while the game was off comes back expired, which is the honest answer rather than a
+    /// quietly refreshed lie.
+    ///
+    /// The hivemind link is deliberately not saved. It is a relationship between agents alive at
+    /// the same moment, and the host re-establishes it when it restores the group.
+    pub fn save<SV: ReflectMapStorageValue>(
+        &self,
+        markers: &ReflectMapMarkerRegistry,
+        registry: &TypeRegistry,
+    ) -> Result<ReflectMapSave<SV>, CaptureError> {
+        capture_map(&self.snapshot(), markers, registry)
+    }
+
+    /// Rehydrates a snapshot into this memory, replacing whatever it held.
+    ///
+    /// Entries the app cannot resolve are skipped and reported rather than fatal, so an old save
+    /// with a slot type this build no longer knows still loads the rest.
+    pub fn load<SV>(
+        &self,
+        save: &ReflectMapSave<SV>,
+        markers: &ReflectMapMarkerRegistry,
+        registry: &TypeRegistry,
+        report: Option<&mut RehydrateReport>,
+    ) where
+        SV: ReflectMapStorageValue + for<'a> serde::Deserializer<'a>,
+    {
+        let slots = rehydrate_map::<SV>(save, markers, registry, report);
+        self.restore(slots);
     }
 }

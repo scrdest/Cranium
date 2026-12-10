@@ -7,6 +7,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! The stock hysteresis considerations: thrash guard and perseveration guard.
 
 use bevy::prelude::*;
+use cranium_core::clock::CraniumClock;
 use cranium_core::actions::ActionTemplate;
 use cranium_core::considerations::{
     AcceptsConsiderationRegistrations, 
@@ -15,7 +16,7 @@ use cranium_core::considerations::{
 };
 use cranium_core::context::Context;
 use cranium_core::hysteresis::{
-    incumbent_affinity, recency_penalty, ActionHistory, HistoryEntry, HysteresisClock, Outcome,
+    incumbent_affinity, recency_penalty, ActionHistory, HistoryEntry, Outcome,
     REPEATABLE_PARAM, HISTORY_CAPACITY,
 };
 use cranium_core::identifiers::ActionId;
@@ -56,7 +57,7 @@ fn score(world: &World, ai: Entity, ctx: ActionContextRef, params: Consideration
 
 fn history_test_app() -> (App, Entity) {
     let mut app = App::new();
-    app.init_resource::<HysteresisClock>();
+    app.init_resource::<CraniumClock>();
 
     let ai = app.world_mut().spawn(ActionHistory::new()).id();
 
@@ -145,11 +146,11 @@ fn a_recent_failure_is_penalised_and_an_old_one_is_forgiven() {
     let ctx = context_with(1);
     record(&mut app, ai, ctx.clone(), 3, Outcome::Failed);
 
-    app.world_mut().resource_mut::<HysteresisClock>().tick = 5;
+    app.world_mut().resource_mut::<CraniumClock>().snap_to_tick(5);
     assert_eq!(score(app.world(), ai, ctx.clone(), Default::default()), Some(0.0));
 
     // Past the window the failure stops counting.
-    app.world_mut().resource_mut::<HysteresisClock>().tick = 10_000;
+    app.world_mut().resource_mut::<CraniumClock>().snap_to_tick(10_000);
     assert_eq!(score(app.world(), ai, ctx, Default::default()), Some(1.0));
 }
 
@@ -162,7 +163,7 @@ fn a_recent_success_suppresses_a_repeat_unless_it_is_repeatable() {
     let ctx = context_with(1);
     record(&mut app, ai, ctx.clone(), 3, Outcome::Succeeded);
 
-    app.world_mut().resource_mut::<HysteresisClock>().tick = 5;
+    app.world_mut().resource_mut::<CraniumClock>().snap_to_tick(5);
     assert_eq!(score(app.world(), ai, ctx.clone(), Default::default()), Some(0.0));
 
     let mut params = CraniumKvMap::<String, cranium_core::considerations::ParamValue>::default();

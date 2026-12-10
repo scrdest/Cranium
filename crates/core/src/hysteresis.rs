@@ -25,6 +25,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use bevy::prelude::*;
 
+use crate::clock::CraniumClock;
 use crate::considerations::{ConsiderationInputs, ConsiderationOutputs, ConsiderationParams};
 use crate::identifiers::ActionId;
 use crate::types::{ActionContextRef, ActionScore, CraniumList};
@@ -188,19 +189,6 @@ pub const INCUMBENT_AFFINITY_KEY: &str = "cranium:incumbent_affinity";
 /// The key [`recency_penalty`] is registered under.
 pub const RECENCY_PENALTY_KEY: &str = "cranium:recency_penalty";
 
-/// A Cranium-owned tick counter, so stock considerations can express windows in ticks.
-/// 
-/// Hosts with their own clock can drive this instead of letting the plugin advance it.
-#[derive(Resource, Debug, Default)]
-pub struct HysteresisClock {
-    /// Ticks since start.
-    pub tick: u64,
-}
-
-fn advance_hysteresis_clock(mut clock: ResMut<HysteresisClock>) {
-    clock.tick = clock.tick.wrapping_add(1);
-}
-
 fn param_score(params: &ConsiderationParams, key: &str) -> Option<ActionScore> {
     params.get(key).and_then(|value| value.as_score())
 }
@@ -245,7 +233,7 @@ pub fn incumbent_affinity(
 pub fn recency_penalty(
     inputs: ConsiderationInputs,
     histories: Query<&ActionHistory>,
-    clock: Res<HysteresisClock>,
+    clock: Res<CraniumClock>,
 ) -> ConsiderationOutputs {
     let (ai, _pawn, context, action, params) = inputs.0;
 
@@ -261,7 +249,7 @@ pub fn recency_penalty(
         .unwrap_or(DEFAULT_FAILURE_WINDOW_TICKS as ActionScore)
         .max(0.0) as u64;
 
-    if clock.tick.saturating_sub(entry.tick) > window {
+    if clock.tick().saturating_sub(entry.tick) > window {
         return Some(1.0);
     }
 
@@ -281,21 +269,18 @@ pub fn recency_penalty(
     Some(1.0)
 }
 
-/// Registers the stock considerations and the tick counter they read.
-/// 
-/// Registering is separate from the considerations themselves so a host that already keeps its
-/// own clock can register the systems and drive [`HysteresisClock`] manually.
+/// Registers the stock considerations.
+///
+/// The considerations read [`CraniumClock`], which `CraniumPlugin` installs and advances. This
+/// plugin only makes sure the resource exists, so a host that drives Cranium time itself - or
+/// swaps in its own clock plugin - is never fought by a second advance system.
 pub struct HysteresisPlugin;
 
 impl Plugin for HysteresisPlugin {
     fn build(&self, app: &mut App) {
         use crate::considerations::AcceptsConsiderationRegistrations;
 
-        app.init_resource::<HysteresisClock>()
-            .add_systems(
-                FixedUpdate,
-                advance_hysteresis_clock.in_set(crate::schedule::CraniumSet::Preflights),
-            )
+        app.init_resource::<CraniumClock>()
             .register_consideration(incumbent_affinity, INCUMBENT_AFFINITY_KEY)
             .register_consideration(recency_penalty, RECENCY_PENALTY_KEY);
     }
