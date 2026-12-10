@@ -33,7 +33,7 @@ pub mod traces;
 pub mod validation;
 pub mod identifiers;
 pub mod lods;
-// pub mod memories;
+pub mod memories;
 pub mod pawn;
 pub mod reinit;
 pub mod reflectmap;

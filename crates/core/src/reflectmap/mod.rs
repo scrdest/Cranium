@@ -223,4 +223,59 @@ mod test {
         let registry = app.world().resource::<ReflectMapMarkerRegistry>();
         assert!(registry.by_name.contains_key("ActorSlot"));
     }
+
+    // Group 1b: removal
+    #[test]
+    fn removing_a_slot_leaves_the_others_alone() {
+        let mut map = ReflectMap::default();
+        map.insert::<ActorSlot>(key("actor"), AgentHandle(7));
+        map.insert::<EnemyOneSlot>(key("enemies"), AgentHandle(3));
+
+        assert!(map.remove::<ActorSlot>("actor".into()));
+
+        assert_eq!(map.get::<ActorSlot>("actor".into()), None);
+        assert_eq!(map.get::<EnemyOneSlot>("enemies".into()), Some(&AgentHandle(3)));
+        assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_slot_that_was_never_there_is_not_an_error() {
+        let mut map = ReflectMap::default();
+
+        assert!(
+            !map.remove::<ActorSlot>("nobody".into()),
+            "a miss reports false rather than panicking"
+        );
+    }
+
+    /// Removal is keyed by marker as well as name, so one union variant can go without
+    /// taking the other with it.
+    #[test]
+    fn removing_one_union_variant_keeps_the_other() {
+        let mut map = ReflectMap::default();
+        map.insert::<EnemyOneSlot>(key("enemies"), AgentHandle(3));
+        map.insert::<EnemyManySlot>(key("enemies"), vec![AgentHandle(4)]);
+
+        assert!(map.remove::<EnemyOneSlot>("enemies".into()));
+
+        assert_eq!(map.get::<EnemyOneSlot>("enemies".into()), None);
+        assert_eq!(map.get::<EnemyManySlot>("enemies".into()), Some(&vec![AgentHandle(4)]));
+    }
+
+    #[test]
+    fn retain_drops_only_what_the_predicate_rejects() {
+        let mut map = ReflectMap::default();
+        map.insert::<ActorSlot>(key("actor"), AgentHandle(7));
+        map.insert::<EnemyOneSlot>(key("enemies"), AgentHandle(3));
+        map.insert::<EnemyOneSlot>(key("target"), AgentHandle(9));
+
+        // Keyed on the name only: which string the marker key holds depends on
+        // `reflectmap_keys_by_name_const`, so the test must not care.
+        let dropped = map.retain(|_marker, key, _| key != "enemies");
+
+        assert_eq!(dropped, 1);
+        assert!(map.contains::<ActorSlot>("actor".into()));
+        assert!(map.contains::<EnemyOneSlot>("target".into()));
+        assert!(!map.contains::<EnemyOneSlot>("enemies".into()));
+    }
 }

@@ -12,9 +12,13 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! The backing library's datatype should be treated as a hidden implementation detail 
 //! for the overwhelming majority of possible purposes.
 use bevy::platform::sync::Arc;
+use bevy::platform::sync::Weak;
 
 /// The underlying 'backend' type for ThreadSafeRef
 type ThreadSafeRefValue<T> = Arc<T>;
+
+/// The underlying 'backend' type for [`ThreadSafeWeak`].
+type ThreadSafeWeakValue<T> = Weak<T>;
 
 /// An abstraction over whatever thread-safe shared pointer type (i.e. [`Arc<T>`]-like) 
 /// the library has decided to use.
@@ -103,5 +107,39 @@ impl<T: PartialOrd + ?Sized> PartialOrd for ThreadSafeRef<T> {
 impl<T: Ord + ?Sized> Ord for ThreadSafeRef<T> {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
         self.wrapped.cmp(&other.wrapped)
+    }
+}
+
+/// An abstraction over whatever weak sibling of [`ThreadSafeRef`]'s backend the
+/// library has decided to use.
+///
+/// A weak handle does not keep the value alive: [`ThreadSafeWeak::upgrade()`] returns `None`
+/// once every [`ThreadSafeRef`] to it is gone. This is what lets one thing refer to another
+/// without owning it - a hivemind link must not keep a shared memory alive, and must not be
+/// the reason it is still allocated after the group disbands.
+#[derive(Debug, Clone)]
+pub struct ThreadSafeWeak<T: ?Sized> {
+    pub(crate) wrapped: ThreadSafeWeakValue<T>,
+}
+
+impl<T: ?Sized> ThreadSafeWeak<T> {
+    /// Wraps an existing backend weak pointer.
+    #[inline]
+    pub fn new_from_ref(val: ThreadSafeWeakValue<T>) -> Self {
+        Self { wrapped: val }
+    }
+
+    /// Resolves to a strong handle, or `None` if the target has been dropped.
+    #[inline]
+    pub fn upgrade(&self) -> Option<ThreadSafeRef<T>> {
+        self.wrapped.upgrade().map(ThreadSafeRef::new_from_ref)
+    }
+}
+
+impl<T: ?Sized> ThreadSafeRef<T> {
+    /// Creates a weak handle to this value.
+    #[inline]
+    pub fn downgrade(&self) -> ThreadSafeWeak<T> {
+        ThreadSafeWeak::new_from_ref(Arc::downgrade(&self.wrapped))
     }
 }

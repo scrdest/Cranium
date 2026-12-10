@@ -117,7 +117,7 @@ _localdocs/                GITIGNORED journal: _notes.txt, _todos.txt, strategic
 
 | File | Contents |
 |---|---|
-| `lib.rs` | module list only. `brain`, `memories`, `senses` are **commented out** (`senses.rs` still on disk, orphaned). Re-exports `bevy` itself as `cranium::bevy`. |
+| `lib.rs` | module list only. `brain` and `senses` are **commented out** (`senses.rs` still on disk, orphaned); `memories` is in the tree. Re-exports `bevy` itself as `cranium::bevy`. |
 | `decision_loop.rs` | **the engine.** `decision_engine()` + `run_decision_for_request()`, `consideration_adjustment()`, `DecisionEngineConfig`, dispatch bridges. |
 | `actions.rs` | `Action`, `ScoredAction`, `ActionTemplate`, `ActionPickCallback`, `ActionHandlerKeyToSystemMap`, `ActionHandlerPlugin`, `ActionTriggerEvent` guardrail trait. |
 | `actionset.rs` | `ActionSet` (runtime, `Arc`'d templates) ⇄ `ActionSetRaw` (serde mirror, `serde(from/into)`). |
@@ -358,7 +358,8 @@ Verified observations — treat as the "don't step here" list:
     `utility_concepts.rs`, `type_registry.rs` — none of which still exist).
 12. `examples/e2e` deliberately sleeps 10s before exiting so one-off terminal users can read
     the logs. That's not a hang.
-13. `senses.rs` exists but is not in the module tree; `senses`/`brain`/`memories` are planned.
+13. `senses.rs` exists but is not in the module tree; `senses`/`brain` are planned. `memories`
+    is in the tree as a data structure, with no systems or plugin wiring yet.
 14. **`SmartObjects` cannot arrive in a spawn payload.** It wraps `ThreadSafeRef` (`Arc`), which has no
     `ReflectDeserialize`, so a host declaring "this is an agent" needs a plain component that
     server-side glue (`On<Add, T>` observer) turns into `SmartObjects`. Verified: reflect-only structs
@@ -484,6 +485,25 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   Covered end to end: `crates/core/tests/decision_trace.rs` drives the real request pipeline
   (drain, select, engine, maintain) in a bare `App` and asserts that a focused AI records a
   winner while an unfocused one records nothing.
+
+- **Memory** (data structure implemented, no systems wired yet). `memories.rs`: a `ReflectMap`
+  plus expiry. Each belief carries an absolute `MemoryDeadline`; writers pass a `MemoryTtl`
+  because ticks are the readable unit, so what is stored means the same thing after a reload.
+  Every read takes the current `MemoryTick` and treats an expired belief as absent without
+  mutating, which is what keeps reads shared and cheap; `sweep_slot` is what physically drops
+  things, one marker type at a time because the map stores type-erased values. A `MemorySlot`
+  is one belief or a list of them, each entry with its own deadline - a sighting sensor
+  replaces the whole list, because it has just looked. `Belief::Sourced` records a
+  `MemorySource` - sensor, inference, fabricated or host - and a `Credence` for AIs that want
+  provenance, while `Belief::Plain` is what a simple one writes. `Fabricated` is the source
+  gameplay verbs produce (slander, illusion), as distinct from `Host`, which is a system
+  outside the simulation speaking through the API. Memories are beliefs, not facts: nothing
+  verifies them, and an inferred enemy position may be wildly wrong. A `Memory` may hold a
+  *weak* link to another it defers to (hivemind): a read that misses locally walks up the
+  chain, bounded by `MEMORY_HIVE_DEPTH_LIMIT`, and writes never leave the memory they were
+  made on. `MemoryList` is the single alias to change if a small-vector is ever wanted. 20
+  unit tests pin the expiry boundaries, per-entry deadlines, hive precedence and fall-through,
+  and sweeping.
 
 - **Content validation** (implemented). `validation.rs`
   is asset-free and engine-free: `Severity`, stable `DiagnosticCode` strings, `Diagnostic`,

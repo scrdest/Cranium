@@ -244,6 +244,33 @@ impl ReflectMap {
         }
     }
 
+    /// Removes the value stored under this marker and key.
+    ///
+    /// Returns true if there was something to remove. A miss is not an error: a TTL sweep
+    /// removing an entry that has already gone is the ordinary case, not a fault.
+    ///
+    /// See [`ReflectMap::insert()`] to put something back.
+    pub fn remove<M: ReflectMapTypeMarker>(&mut self, key: ReflectMapKey) -> bool {
+        let key_id = cfg_select! {
+            feature = "reflectmap_keys_by_name_const" => { M::NAME },
+            _ => Type::of::<M>().path()
+        };
+        self.entries.remove(&(key_id, key)).is_some()
+    }
+
+    /// Keeps only the entries the predicate approves, returning how many were dropped.
+    ///
+    /// The predicate sees the marker, the key and the type-erased value, because a sweep has
+    /// to decide per entry without knowing any concrete type.
+    pub fn retain(
+        &mut self,
+        mut keep: impl FnMut(&'static str, &str, &dyn Reflect) -> bool,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|(marker, key), value| keep(marker, key.as_ref(), value.as_ref()));
+        before - self.entries.len()
+    }
+
     /// Returns the length of the underlying map. 
     /// See [`HashMap::len()`] for details.
     pub fn len(&self) -> usize { self.entries.len() }
