@@ -209,9 +209,9 @@ pub(crate) struct DecisionRequestedMsg<I: HostIdType> {
 
 /// A request to record a belief on one AI, resolved to an entity by the handler.
 #[derive(Message, Debug, Clone)]
-pub(crate) struct MemoryWriteRequestMsg<I: HostIdType> {
+pub(crate) struct MemoryWriteRequestMsg {
     /// The AI to write to, by host id.
-    pub(crate) target: I,
+    pub(crate) target: NativeHostIdType,
     /// The name of the belief.
     pub(crate) key: String,
     /// How long the belief stays valid, in Cranium ticks.
@@ -363,16 +363,25 @@ fn list_action_set_manifest(
 /// was never told anything owns nothing, which is why `believed` treats a missing component and
 /// a missing belief as the same answer. Writes are grouped per entity first, so two first-writes
 /// in one frame land in one memory instead of racing into two components.
-pub(crate) fn memory_write_msg_handler<I: HostIdType + 'static>(
-    host_id_registry: Res<HostIdToEntityRegistry<I>>,
+///
+/// A value that names an entity arrives as a host id and is resolved to its Cranium identity here,
+/// before anything is stored: the memory holds identities, never the host's own vocabulary.
+pub(crate) fn memory_write_msg_handler(
+    host_id_registry: Option<Res<HostIdToEntityRegistry<NativeHostIdType>>>,
+    cranium_ids: Res<cranium_core::ids::CraniumEntityMap>,
     clock: Res<cranium_core::clock::CraniumClock>,
     mut memories: Query<&mut cranium_core::memories::MemoryComponent>,
     mut commands: Commands,
-    mut requests: MessageReader<MemoryWriteRequestMsg<I>>,
+    mut requests: MessageReader<MemoryWriteRequestMsg>,
 ) {
+    // The FFI speaks `NativeHostIdType`; an app declared with a different host id type has no
+    // registry these ids could be resolved against, so there is nothing to write to.
+    let Some(host_id_registry) = host_id_registry else {
+        return;
+    };
     let now = cranium_core::memories::MemoryTick(clock.tick());
 
-    let mut by_entity: HashMap<Entity, Vec<MemoryWriteRequestMsg<I>>> = HashMap::new();
+    let mut by_entity: HashMap<Entity, Vec<MemoryWriteRequestMsg>> = HashMap::new();
 
     for request in requests.read().cloned() {
         match host_id_registry.0.get(&request.target).copied() {
@@ -388,29 +397,56 @@ pub(crate) fn memory_write_msg_handler<I: HostIdType + 'static>(
     }
 
     for (entity, writes) in by_entity {
-        match memories.get_mut(entity) {
-            Ok(component) => {
-                for write in &writes {
-                    crate::memory::apply_write(
-                        &write.value,
-                        &component.0,
-                        write.key.clone().into(),
-                        cranium_core::memories::MemoryTtl(write.ttl),
-                        now,
-                    );
+        // Host ids in the values are resolved here, at the boundary: what goes into the memory is a
+        // CraniumId, so a host-side rename cannot leave a belief pointing at nothing later.
+        let resolved: Vec<(String, u64, crate::memory::MemoryValue)> = writes
+            .iter()
+            .filter_map(|write| {
+                let value = crate::memory::resolve(&write.value, |host_id| {
+                    host_id_registry
+                        .0
+                        .get(host_id)
+                        .and_then(|entity| cranium_ids.id_of(*entity))
+                });
+
+                match value {
+                    Some(value) => Some((write.key.clone(), write.ttl, value)),
+                    None => {
+                        #[cfg(feature = "logging")]
+                        log::warn!(
+                            "Memory write naming an unrecognized/untracked Entity ignored. Key: {}",
+                            write.key
+                        );
+
+                        None
+                    }
                 }
+            })
+            .collect();
+
+        if resolved.is_empty() {
+            continue;
+        }
+
+        let apply_all = |memory: &cranium_core::memories::Memory| {
+            for (key, ttl, value) in &resolved {
+                crate::memory::apply_write(
+                    value,
+                    memory,
+                    key.clone().into(),
+                    cranium_core::memories::MemoryTtl(*ttl),
+                    now,
+                );
             }
+        };
+
+        match memories.get_mut(entity) {
+            Ok(component) => apply_all(&component.0),
             Err(_) => {
                 let memory = cranium_core::memories::Memory::new();
-                for write in &writes {
-                    crate::memory::apply_write(
-                        &write.value,
-                        &memory,
-                        write.key.clone().into(),
-                        cranium_core::memories::MemoryTtl(write.ttl),
-                        now,
-                    );
-                }
+
+                apply_all(&memory);
+
                 commands
                     .entity(entity)
                     .insert(cranium_core::memories::MemoryComponent(memory));
@@ -425,7 +461,7 @@ pub(crate) fn process_input_messages(
     mut exit_writer: MessageWriter<AppExit>,
     mut message_queue: MessageWriter<QueuedApiOutMessage>, 
     mut decisions_requested_writer: MessageWriter<DecisionRequestedMsg<NativeHostIdType>>,
-    mut memory_writes: MessageWriter<MemoryWriteRequestMsg<NativeHostIdType>>,
+    mut memory_writes: MessageWriter<MemoryWriteRequestMsg>,
     mut removal_rq_writer: MessageWriter<HostEntityRequestRemovalMessage<NativeHostIdType>>,
     mut upsert_rq_writer: MessageWriter<spawn::HostSpawnRequestMsg<NativeHostIdType>>,
     mut ffi_settings: ResMut<ContextFfiSettings>,
@@ -1661,7 +1697,7 @@ mod registration_ack_test {
         app.add_message::<QueuedApiOutMessage>();
         app.add_message::<cranium_core::events::NoDecisionMessage>();
         app.add_message::<DecisionRequestedMsg<NativeHostIdType>>();
-        app.add_message::<MemoryWriteRequestMsg<NativeHostIdType>>();
+        app.add_message::<MemoryWriteRequestMsg>();
         app.add_message::<HostEntityRequestRemovalMessage<NativeHostIdType>>();
         app.add_message::<crate::spawn::HostSpawnRequestMsg<NativeHostIdType>>();
 
@@ -1803,28 +1839,30 @@ mod registration_ack_test {
 mod memory_write_test {
     use super::*;
     use cranium_core::clock::CraniumClock;
+    use cranium_core::ids::CraniumId;
     use cranium_core::memories::{believed, MemoryComponent, MemoryTick};
     use crate::memory::U64Slot;
 
     fn test_app() -> (App, Entity) {
         let mut app = App::new();
-        app.add_message::<MemoryWriteRequestMsg<u64>>();
+        app.add_message::<MemoryWriteRequestMsg>();
 
         let entity = app.world_mut().spawn_empty().id();
 
-        let mut registry = HostIdToEntityRegistry::<u64>::default();
-        registry.0.insert(7u64, entity);
+        let mut registry = HostIdToEntityRegistry::<NativeHostIdType>::default();
+        registry.0.insert(NativeHostIdType::from(7u64), entity);
 
         app.insert_resource(registry)
+            .init_resource::<cranium_core::ids::CraniumEntityMap>()
             .init_resource::<CraniumClock>()
-            .add_systems(PreUpdate, memory_write_msg_handler::<u64>);
+            .add_systems(PreUpdate, memory_write_msg_handler);
 
         (app, entity)
     }
 
     fn write(app: &mut App, target: u64, value: cranium_ffi::MemoryWriteValue) {
         app.world_mut().write_message(MemoryWriteRequestMsg {
-            target,
+            target: NativeHostIdType::from(target),
             key: "threat".into(),
             ttl: 5,
             value,
@@ -1848,6 +1886,43 @@ mod memory_write_test {
         assert_eq!(
             believed::<U64Slot>(Some(component), "threat", MemoryTick(0)),
             Some(3)
+        );
+    }
+
+    /// A value that names an entity arrives as a host id and is stored as the Cranium identity, so
+    /// a later host-side rename cannot leave the belief pointing at nothing.
+    #[test]
+    fn a_host_id_value_is_stored_as_the_cranium_identity() {
+        let (mut app, entity) = test_app();
+
+        let other = app.world_mut().spawn_empty().id();
+        let other_id = CraniumId::from_index_and_generation(12, 0);
+
+        app.world_mut()
+            .resource_mut::<cranium_core::ids::CraniumEntityMap>()
+            .insert(other_id, other);
+        app.world_mut()
+            .resource_mut::<HostIdToEntityRegistry<NativeHostIdType>>()
+            .0
+            .insert(NativeHostIdType::from(9u64), other);
+
+        app.world_mut().write_message(MemoryWriteRequestMsg {
+            target: NativeHostIdType::from(7u64),
+            key: "target".into(),
+            ttl: 5,
+            value: cranium_ffi::MemoryWriteValue::HostId(9u64.into()),
+        });
+
+        app.update();
+
+        let component = app
+            .world()
+            .get::<MemoryComponent>(entity)
+            .expect("the write created the memory");
+
+        assert_eq!(
+            believed::<crate::memory::CraniumIdSlot>(Some(component), "target", MemoryTick(0)),
+            Some(other_id)
         );
     }
 

@@ -12,22 +12,28 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! implements the same trait and ignores this module entirely.
 //!
 //! Everything written here is attributed to [`MemorySource::Host`] with full confidence, because
-//! that is what it is - the host telling Cranium what it knows. A host that wants to record
-//! something it made up rather than something it observed needs a different source, which is a
-//! separate question from the shape of the value.
+//! that is what it is - the host telling Cranium what it knows.
+//!
+//! # Two shapes, on purpose
+//!
+//! [`cranium_ffi::MemoryWriteValue`] is what crosses the channel. [`MemoryValue`] is what gets
+//! stored, and it deliberately cannot express a host id. A host may name an entity by its own id,
+//! but Cranium resolves that to a [`CraniumId`] on the way in and stores only that: a memory that
+//! remembered host ids would turn every host-side rename into a stale reference inside a save.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use cranium_core::bevy::prelude::*;
 use cranium_core::bevy::reflect::TypePath;
+use cranium_core::ids::CraniumId;
 use cranium_core::memories::{
     Credence, Memory, MemorySlot, MemorySlotMarker, MemorySource, MemoryTick, MemoryTtl,
     RegisterMemorySlot,
 };
 use cranium_core::reflectmap::ReflectMapTypeMarker;
 use cranium_core::types::ReflectMapKey;
-use cranium_ffi::MemoryWriteValue;
+use cranium_ffi::{MemoryWriteValue, NativeHostIdType};
 
 /// Defines one slot type for a value the FFI can carry.
 macro_rules! host_memory_slot {
@@ -53,13 +59,57 @@ host_memory_slot!{F64Slot, f64, "A memory slot holding an [`f64`] the host wrote
 host_memory_slot!{BoolSlot, bool, "A memory slot holding a [`bool`] the host wrote."}
 host_memory_slot!{StringSlot, String, "A memory slot holding a [`String`] the host wrote."}
 host_memory_slot!{StringListSlot, Vec<String>, "A memory slot holding a list of [`String`]s the host wrote."}
+host_memory_slot!{CraniumIdSlot, CraniumId, "A memory slot holding the [`CraniumId`] a host id resolved to."}
+
+/// A value on its way into a memory: the wire shapes, minus the host's own vocabulary.
+///
+/// The host can address an entity, but it cannot make Cranium *remember* a host id - by the time a
+/// value reaches [`apply_write`] it is a [`CraniumId`] or it is one of the plain values.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemoryValue {
+    /// A signed integer.
+    Integer(i64),
+    /// An unsigned integer.
+    Unsigned(u64),
+    /// A float.
+    Float(f64),
+    /// A flag.
+    Bool(bool),
+    /// A string.
+    Text(String),
+    /// A list of strings.
+    TextList(Vec<String>),
+    /// The entity a host id named, as Cranium knows it.
+    Identity(CraniumId),
+}
+
+/// Converts a write the host sent into the value that gets stored.
+///
+/// `resolve` is how a host id becomes a [`CraniumId`]; it returns `None` for an id Cranium does not
+/// know, and the write is then dropped rather than stored pointing at nothing.
+pub fn resolve(
+    write: &MemoryWriteValue,
+    resolve: impl Fn(&NativeHostIdType) -> Option<CraniumId>,
+) -> Option<MemoryValue> {
+    let value = match write {
+        MemoryWriteValue::Integer(value) => MemoryValue::Integer(*value),
+        MemoryWriteValue::Unsigned(value) => MemoryValue::Unsigned(*value),
+        MemoryWriteValue::Float(value) => MemoryValue::Float(*value),
+        MemoryWriteValue::Bool(value) => MemoryValue::Bool(*value),
+        MemoryWriteValue::Text(value) => MemoryValue::Text(value.clone()),
+        MemoryWriteValue::TextList(values) => MemoryValue::TextList(values.clone()),
+        MemoryWriteValue::HostId(host_id) => MemoryValue::Identity(resolve(host_id)?),
+    };
+
+    Some(value)
+}
 
 /// Records `value` in `memory` under `key`, believed for `ttl` ticks from `now`.
 ///
 /// The belief is attributed to [`MemorySource::Host`], and writing the same key again replaces the
 /// previous belief of the same type.
 pub fn apply_write(
-    value: &MemoryWriteValue,
+    value: &MemoryValue,
     memory: &Memory,
     key: ReflectMapKey,
     ttl: MemoryTtl,
@@ -69,22 +119,22 @@ pub fn apply_write(
     let confidence = Credence::clamped(1.0);
 
     match value {
-        MemoryWriteValue::Integer(value) => {
+        MemoryValue::Integer(value) => {
             memory.write_sourced::<I64Slot>(key, *value, source, confidence, ttl, now)
         }
-        MemoryWriteValue::Unsigned(value) => {
+        MemoryValue::Unsigned(value) => {
             memory.write_sourced::<U64Slot>(key, *value, source, confidence, ttl, now)
         }
-        MemoryWriteValue::Float(value) => {
+        MemoryValue::Float(value) => {
             memory.write_sourced::<F64Slot>(key, *value, source, confidence, ttl, now)
         }
-        MemoryWriteValue::Bool(value) => {
+        MemoryValue::Bool(value) => {
             memory.write_sourced::<BoolSlot>(key, *value, source, confidence, ttl, now)
         }
-        MemoryWriteValue::Text(value) => {
+        MemoryValue::Text(value) => {
             memory.write_sourced::<StringSlot>(key, value.clone(), source, confidence, ttl, now)
         }
-        MemoryWriteValue::TextList(values) => memory.write_sourced::<StringListSlot>(
+        MemoryValue::TextList(values) => memory.write_sourced::<StringListSlot>(
             key,
             values.clone(),
             source,
@@ -92,6 +142,9 @@ pub fn apply_write(
             ttl,
             now,
         ),
+        MemoryValue::Identity(value) => {
+            memory.write_sourced::<CraniumIdSlot>(key, *value, source, confidence, ttl, now)
+        }
     }
 }
 
@@ -107,14 +160,16 @@ pub fn register_host_memory_slots(app: &mut App) {
         .register_type::<f64>()
         .register_type::<bool>()
         .register_type::<String>()
-        .register_type::<Vec<String>>();
+        .register_type::<Vec<String>>()
+        .register_type::<CraniumId>();
 
     app.register_memory_slot::<I64Slot>()
         .register_memory_slot::<U64Slot>()
         .register_memory_slot::<F64Slot>()
         .register_memory_slot::<BoolSlot>()
         .register_memory_slot::<StringSlot>()
-        .register_memory_slot::<StringListSlot>();
+        .register_memory_slot::<StringListSlot>()
+        .register_memory_slot::<CraniumIdSlot>();
 }
 
 #[cfg(test)]
@@ -131,6 +186,10 @@ mod tests {
             .and_then(|belief| belief.attribution())
     }
 
+    fn identified(index: u32) -> CraniumId {
+        CraniumId::from_index_and_generation(index, 0)
+    }
+
     /// A host write has to look like a host write: provenance is the whole reason the sourced
     /// variant exists, and a shim that quietly used the plain write would lose it.
     #[test]
@@ -139,7 +198,7 @@ mod tests {
         let now = MemoryTick(3);
 
         apply_write(
-            &MemoryWriteValue::Text("hello".into()),
+            &MemoryValue::Text("hello".into()),
             &memory,
             "greeting".into(),
             MemoryTtl(5),
@@ -157,23 +216,24 @@ mod tests {
     }
 
     #[test]
-    fn every_ffi_shape_lands_in_its_own_slot() {
+    fn every_stored_shape_lands_in_its_own_slot() {
         let memory = Memory::new();
         let now = MemoryTick(1);
         let ttl = MemoryTtl(10);
 
-        apply_write(&MemoryWriteValue::Integer(-2), &memory, "a".into(), ttl, now);
-        apply_write(&MemoryWriteValue::Unsigned(u64::MAX), &memory, "b".into(), ttl, now);
-        apply_write(&MemoryWriteValue::Float(0.5), &memory, "c".into(), ttl, now);
-        apply_write(&MemoryWriteValue::Bool(false), &memory, "d".into(), ttl, now);
-        apply_write(&MemoryWriteValue::Text("x".into()), &memory, "e".into(), ttl, now);
+        apply_write(&MemoryValue::Integer(-2), &memory, "a".into(), ttl, now);
+        apply_write(&MemoryValue::Unsigned(u64::MAX), &memory, "b".into(), ttl, now);
+        apply_write(&MemoryValue::Float(0.5), &memory, "c".into(), ttl, now);
+        apply_write(&MemoryValue::Bool(false), &memory, "d".into(), ttl, now);
+        apply_write(&MemoryValue::Text("x".into()), &memory, "e".into(), ttl, now);
         apply_write(
-            &MemoryWriteValue::TextList(alloc::vec!["p".into(), "q".into()]),
+            &MemoryValue::TextList(alloc::vec!["p".into(), "q".into()]),
             &memory,
             "f".into(),
             ttl,
             now,
         );
+        apply_write(&MemoryValue::Identity(identified(7)), &memory, "g".into(), ttl, now);
 
         assert_eq!(memory.read::<I64Slot>("a".into(), now), Some(-2));
         assert_eq!(memory.read::<U64Slot>("b".into(), now), Some(u64::MAX));
@@ -184,6 +244,37 @@ mod tests {
             memory.read::<StringListSlot>("f".into(), now),
             Some(alloc::vec!["p".to_string(), "q".to_string()])
         );
+        assert_eq!(
+            memory.read::<CraniumIdSlot>("g".into(), now),
+            Some(identified(7))
+        );
+    }
+
+    /// The boundary is where host ids stop: a value named by host id is stored as the Cranium
+    /// identity it resolved to, and nothing host-side is kept.
+    #[test]
+    fn a_host_id_value_resolves_to_a_cranium_identity() {
+        let write = MemoryWriteValue::HostId(9u64.into());
+
+        let resolved = resolve(&write, |_| Some(identified(9)));
+
+        assert_eq!(resolved, Some(MemoryValue::Identity(identified(9))));
+    }
+
+    /// An id Cranium does not know is not stored pointing at nothing.
+    #[test]
+    fn an_unknown_host_id_value_resolves_to_nothing() {
+        let write = MemoryWriteValue::HostId(9u64.into());
+
+        assert_eq!(resolve(&write, |_| None), None);
+    }
+
+    #[test]
+    fn plain_values_pass_through_untouched() {
+        assert_eq!(
+            resolve(&MemoryWriteValue::Unsigned(4), |_| unreachable!()),
+            Some(MemoryValue::Unsigned(4))
+        );
     }
 
     #[test]
@@ -191,7 +282,7 @@ mod tests {
         let memory = Memory::new();
 
         apply_write(
-            &MemoryWriteValue::Bool(true),
+            &MemoryValue::Bool(true),
             &memory,
             "flag".into(),
             MemoryTtl(2),

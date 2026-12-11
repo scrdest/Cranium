@@ -200,6 +200,10 @@ pub enum MemoryWriteValue {
     Text(String),
     /// A list of strings.
     TextList(Vec<String>),
+    /// An entity, named by the host id the host knows it by.
+    ///
+    /// Cranium resolves this to a CraniumId before storing it, so a memory never holds a host id.
+    HostId(NativeHostIdType),
 }
 
 /// An enum of all possible messages Cranium can receive from the outside world.
