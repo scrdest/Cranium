@@ -182,6 +182,26 @@ pub enum EntityOperation {
 }
 
 
+/// A value the host asked Cranium to remember.
+///
+/// The C entry points name the type in the function, so nothing is inferred from a tag here: this
+/// enum exists only so that one message variant can carry any of the shapes across the channel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemoryWriteValue {
+    /// A signed integer.
+    Integer(i64),
+    /// An unsigned integer, for values a signed `i64` cannot carry.
+    Unsigned(u64),
+    /// A float.
+    Float(f64),
+    /// A flag.
+    Bool(bool),
+    /// A string.
+    Text(String),
+    /// A list of strings.
+    TextList(Vec<String>),
+}
+
 /// An enum of all possible messages Cranium can receive from the outside world.
 #[derive(Debug)]
 pub enum ApiInMsg {
@@ -199,6 +219,22 @@ pub enum ApiInMsg {
     /// Triggers Cranium to run AI decision processing for specified target Entities (by Host ID).
     RequestDecision {
         targets: Vec<(RequestKey, NativeHostIdType)>,
+    },
+
+    /// Records a belief on one AI, on the host authority.
+    ///
+    /// `key` names the belief, `ttl` says how many Cranium ticks it stays believed, and `value`
+    /// carries both the data and its type. The AI is addressed by host id; one that has never been
+    /// written to gets a memory on this call.
+    MemoryWrite {
+        /// The AI to write to, by host id.
+        target: NativeHostIdType,
+        /// The name of the belief.
+        key: String,
+        /// How long the belief stays valid, in Cranium ticks.
+        ttl: u64,
+        /// The believed value.
+        value: MemoryWriteValue,
     },
 
     /// Declares how the host wants `Context`s serialized on their way out.

@@ -512,6 +512,14 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
   `Time<Virtual>` relative speed - which is what game speed looks like in here), and the ratio
   or a snap for a one-off correction. A host whose own clock runs at a different rate sets the
   ratio once instead of snapping every frame; snaps stay for loads, time skips and debug.
+  
+  The counter is a `u64` that wraps, and every tick operation is wrapping or saturating, so no
+  tick arithmetic can trap: `advance` returns to zero, `deadline_after` saturates, and the
+  hysteresis window uses `saturating_sub`. At 60 ticks a second the wrap is around ten billion
+  years, so nothing compensates for it - unlike `heartbeat.rs`, which bounds its clock to a wrap
+  period because it is comparing wall-clock deltas, where a periodic reset costs nothing.
+  A clock that wraps is visible in one place: deadlines written just before it read as
+  unexpired just after, which is the same thing as time having been set back.
 - **Memory** (implemented: data structure, plugin, sweep pass, persistence).
   plus expiry. Each belief carries an absolute `MemoryDeadline`; writers pass a `MemoryTtl`
   because ticks are the readable unit, so what is stored means the same thing after a reload.

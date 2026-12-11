@@ -268,6 +268,11 @@ impl Plugin for CraniumPlugin {
         // Cranium time is core, so it is installed once here: memories and hysteresis only
         // assume it exists, and a host that drives its own clock can leave this out.
         app.add_plugins(cranium_core::clock::CraniumClockPlugin);
+        
+        // Identity is core too: every entity gets a `CraniumId` and both bijections are kept
+        // current, so anything that means "the same agent across a save" can say so without
+        // holding an `Entity` handle.
+        app.add_plugins(cranium_core::ids::CraniumIdPlugin);
 
         // Memory is core functionality rather than an optional backend: the sweep pass is
         // cheap, and an app that registers no slot types pays nothing for it.

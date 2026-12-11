@@ -54,6 +54,18 @@ pub const DEFAULT_SECONDS_PER_TICK: f64 = 1.0;
 /// A host whose own clock runs at a different rate need not snap every frame: setting the ratio
 /// once brings the two into step, and snapping stays for the moments they must agree exactly -
 /// a load, a time skip, a debug command.
+///
+/// # Wrapping
+///
+/// The counter is a `u64` and it wraps: [`CraniumClock::advance`] goes from `u64::MAX` back to
+/// zero rather than panicking, and nothing in the library multiplies or divides a tick, so no
+/// tick arithmetic can overflow or trap. At sixty ticks a second the wrap arrives after roughly
+/// ten billion years, which is why nothing compensates for it.
+///
+/// If the clock is ever driven or snapped that far, the consequence is defined rather than
+/// undefined: a deadline written near the end of the cycle reads as still in the future after
+/// the wrap, so those beliefs look alive again. That is indistinguishable from time having been
+/// set back, which is what a wrap is.
 #[derive(Resource, Debug)]
 pub struct CraniumClock {
     tick: u64,
@@ -122,7 +134,7 @@ impl CraniumClock {
         (seconds.max(0.0) / self.seconds_per_tick).round() as u64
     }
 
-    /// Advances by one tick.
+    /// Advances by one tick, wrapping from `u64::MAX` to zero rather than panicking.
     ///
     /// [`CraniumClockPlugin`] does this once per fixed step; a host with its own schedule calls
     /// it instead.
@@ -251,6 +263,17 @@ mod tests {
         clock.advance();
 
         assert_eq!(clock.tick(), 2);
+    }
+
+    /// A long-running process must not fall over when the counter runs out of numbers.
+    #[test]
+    fn the_clock_wraps_rather_than_panicking() {
+        let mut clock = CraniumClock::default();
+        clock.snap_to_tick(u64::MAX);
+
+        clock.advance();
+
+        assert_eq!(clock.tick(), 0);
     }
 
     /// The bug this plugin exists to prevent: two plugins each adding an advance system would

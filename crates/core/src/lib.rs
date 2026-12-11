@@ -30,6 +30,7 @@ pub mod errors;
 pub mod entity_identifier;
 pub mod events;
 pub mod hysteresis;
+pub mod ids;
 pub mod traces;
 pub mod validation;
 pub mod identifiers;

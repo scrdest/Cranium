@@ -98,6 +98,9 @@ pub struct MemoryDeadline(pub u64);
 impl MemoryDeadline {
     /// True once `now` has reached the deadline. A belief lives while `now < deadline`, so it is
     /// already gone on the tick it was due to expire on rather than one tick later.
+    ///
+    /// A deadline written before a clock wrap reads as unexpired again afterwards: see
+    /// [`CraniumClock::advance`].
     #[inline]
     pub fn has_passed(self, now: MemoryTick) -> bool {
         now.0 >= self.0
@@ -278,6 +281,20 @@ impl Default for Memory {
 /// member hands out the handle without handing out the component.
 #[derive(Component, Debug, Clone)]
 pub struct MemoryComponent(pub Memory);
+
+/// What this AI believes under `key`, or `None` if it does not know.
+///
+/// Three absences arrive here and leave as the same `None`: the entity has no memory at all, it
+/// holds no belief under the key, or the belief it holds has expired. A caller can act on none of
+/// them differently, and collapsing them is what lets a component be created on the first write
+/// rather than on every spawn.
+pub fn believed<M: MemorySlotMarker>(
+    memory: Option<&MemoryComponent>,
+    key: impl Into<ReflectMapKey>,
+    now: MemoryTick,
+) -> Option<M::Base> {
+    memory.and_then(|component| component.0.read::<M>(key.into(), now))
+}
 
 impl Memory {
     /// A memory with nothing in it.

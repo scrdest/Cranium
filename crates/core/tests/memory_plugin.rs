@@ -15,6 +15,7 @@ use cranium_core::clock::{CraniumClock, CraniumClockPlugin};
 use cranium_core::memories::{
     Belief, Memory, MemoryComponent, MemoryDeadline, MemoryPlugin, MemorySlot, MemorySlotMarker,
     MemorySource, MemorySweepInterval, MemoryTick, MemoryTtl, RegisterMemorySlot, Timed,
+    believed,
 };
 use cranium_core::reflectmap::{ReflectMapTypeMarker, persistence::ReflectMapSave};
 use cranium_core::reflectmap::registry::ReflectMapMarkerRegistry;
@@ -249,4 +250,53 @@ mod persistence {
             Some(sighting(1))
         );
     }
+}
+
+
+#[test]
+fn a_huge_ttl_saturates_rather_than_overflowing() {
+    let deadline = MemoryTick(u64::MAX - 1).deadline_after(MemoryTtl(10));
+
+    assert_eq!(deadline, MemoryDeadline(u64::MAX));
+}
+
+/// Documents the one place a wrap is visible: a belief written just before it looks alive
+/// again just after. That is the clock having been set back, which is what a wrap is.
+#[test]
+fn a_belief_from_before_the_wrap_reads_as_unexpired_after_it() {
+    let just_before = MemoryTick(u64::MAX - 1);
+    let after = MemoryTick(0);
+
+    assert!(!just_before.deadline_after(MemoryTtl(1)).has_passed(just_before));
+    assert!(!just_before.deadline_after(MemoryTtl(1)).has_passed(after));
+}
+
+#[test]
+fn an_ai_that_was_never_told_anything_believes_nothing() {
+    assert_eq!(believed::<EnemiesSlot>(None, "enemies", MemoryTick(0)), None);
+}
+
+#[test]
+fn believed_collapses_absent_and_expired_into_the_same_answer() {
+    let memory = MemoryComponent(Memory::new());
+
+    assert_eq!(
+        believed::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(0)),
+        None,
+        "nothing was ever stored"
+    );
+
+    memory
+        .0
+        .write::<EnemiesSlot>("enemies".into(), sighting(1), MemoryTtl(5), MemoryTick(0));
+
+    assert_eq!(
+        believed::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(4)),
+        Some(sighting(1))
+    );
+    assert_eq!(
+        believed::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(5)),
+        None,
+        "the deadline has passed"
+    );
 }

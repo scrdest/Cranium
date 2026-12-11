@@ -16,6 +16,7 @@ pub(crate) mod api;
 pub(crate) mod channels;
 pub mod context_payload;
 pub(crate) mod heartbeat;
+pub mod memory;
 pub(crate) mod plugin;
 pub(crate) mod spawn;
 

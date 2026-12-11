@@ -53,3 +53,8 @@ cranium_builtin_simple_type_marker!{CraniumCowStrMarker, CraniumCow<'static, str
 
 // Common Bevy types
 cranium_builtin_simple_type_marker!{EntityMarker, Entity}
+
+// Collections of the above. A marker names one concrete type, so a list needs its own: a
+// `Vec<Entity>` and a `Vec<String>` are different storage shapes with different values inside.
+cranium_builtin_simple_type_marker!{EntityListMarker, Vec<Entity>}
+cranium_builtin_simple_type_marker!{StringListMarker, Vec<String>}

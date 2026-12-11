@@ -61,6 +61,8 @@ impl Plugin for BasicReflectTypemarkersPlugin {
         .register_map_marker::<StringMarker>()
         .register_map_marker::<CraniumCowStrMarker>()
         .register_map_marker::<EntityMarker>()
+        .register_map_marker::<EntityListMarker>()
+        .register_map_marker::<StringListMarker>()
         ;
     }
 }

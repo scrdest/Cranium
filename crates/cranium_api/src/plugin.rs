@@ -155,7 +155,11 @@ impl<I: HostIdType + 'static + Into<NativeHostIdType> + cranium_ffi::HostIdRende
         // Async decision request/response handling.
         app.add_message::<DecisionRequestedMsg::<I>>();
         app.add_message::<cranium_core::events::NoDecisionMessage>();
+        app.add_message::<crate::channels::MemoryWriteRequestMsg::<I>>();
         app.add_systems(PreUpdate, decision_requested_msg_handler::<I>);
+        app.add_systems(PreUpdate, crate::channels::memory_write_msg_handler::<I>);
+        // The slots the FFI can write, each with the sweeper that reclaims it once expired.
+        crate::memory::register_host_memory_slots(app);
         app.add_systems(PostUpdate, decision_failed_handler::<I>);
         app.add_observer(decision_output_handler::<I>);
 

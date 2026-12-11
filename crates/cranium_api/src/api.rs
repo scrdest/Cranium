@@ -737,6 +737,196 @@ macro_rules! impl_ffi_methods_for_type {
     };
 }
 
+// Memory writes: one entry point per (host id type, value type) pair, because C has no generics.
+//
+// The macros below keep the two dimensions from being written out by hand: the innermost one
+// defines a single function for one value type, the middle ones cover the values that need their
+// own parameter handling (a string and a string list), and the outermost one is instantiated once
+// per host id type - so adding a host id type adds every value type with it.
+
+/// Records a belief on one AI, on the authority of the host.
+///
+/// `key` names the belief and `ttl` is how many Cranium ticks it stays believed. Writing the same
+/// key again replaces the previous belief of the same type.
+fn request_memory_write(
+    target: NativeHostIdType,
+    key: String,
+    ttl: u64,
+    value: cranium_ffi::MemoryWriteValue,
+) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::MemoryWrite { target, key, ttl, value })
+}
+
+// A belief name is a plain string, but it is copied out of the host buffer the same way an Action
+// key is, so the host may free its string as soon as the call returns.
+fn ingest_memory_key(raw: FFIRawString) -> Option<String> {
+    ingest_action_key(raw)
+}
+
+/// Defines one entry point for a value that crosses as a plain scalar.
+macro_rules! impl_ffi_memory_write_scalar {
+    ($name:ident, $id_ty:ty, $value_ty:ty, $variant:ident) => {
+        #[doc = concat!(
+            "Records an `", stringify!($value_ty),
+            "` belief on one AI, on the authority of the host. `key` is a nul-terminated belief ",
+            "name, `ttl` counts Cranium ticks, and an AI that has never been written to gets a ",
+            "memory on this call.",
+        )]
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(
+            host_id: $id_ty,
+            key: FFIRawString,
+            ttl: u64,
+            value: $value_ty,
+        ) -> ApiStatus {
+            match ingest_memory_key(key) {
+                Some(key) => request_memory_write(
+                    host_id.into(),
+                    key,
+                    ttl,
+                    cranium_ffi::MemoryWriteValue::$variant(value),
+                ),
+                None => ApiStatus::InvalidArgument,
+            }
+        }
+    };
+}
+
+/// Defines one entry point for a string value, which crosses as a nul-terminated pointer.
+macro_rules! impl_ffi_memory_write_string {
+    ($name:ident, $id_ty:ty) => {
+        /// Records a string belief on one AI, on the authority of the host.
+        ///
+        /// `key` and `value` are nul-terminated; both are copied during the call.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(
+            host_id: $id_ty,
+            key: FFIRawString,
+            ttl: u64,
+            value: FFIRawString,
+        ) -> ApiStatus {
+            let key = match ingest_memory_key(key) {
+                Some(key) => key,
+                None => return ApiStatus::InvalidArgument,
+            };
+
+            match ingest_memory_key(value) {
+                Some(value) => request_memory_write(
+                    host_id.into(),
+                    key,
+                    ttl,
+                    cranium_ffi::MemoryWriteValue::Text(value),
+                ),
+                None => ApiStatus::InvalidArgument,
+            }
+        }
+    };
+}
+
+/// Defines one entry point for a list of strings, which crosses as a borrowed array.
+macro_rules! impl_ffi_memory_write_text_list {
+    ($name:ident, $id_ty:ty) => {
+        /// Records a list-of-strings belief on one AI, on the authority of the host.
+        ///
+        /// `items` must point at `count` readable nul-terminated strings; the array is borrowed for
+        /// the duration of the call and never freed by Cranium. Every entry shares one deadline.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(
+            host_id: $id_ty,
+            key: FFIRawString,
+            ttl: u64,
+            items: *const FFIRawString,
+            count: usize,
+        ) -> ApiStatus {
+            let key = match ingest_memory_key(key) {
+                Some(key) => key,
+                None => return ApiStatus::InvalidArgument,
+            };
+
+            let items = match unsafe { slice_from_raw(items, count) } {
+                Some(items) => items,
+                None => return ApiStatus::InvalidArgument,
+            };
+
+            let mut values = Vec::with_capacity(items.len());
+
+            for item in items {
+                match ingest_memory_key(*item) {
+                    Some(value) => values.push(value),
+                    None => return ApiStatus::InvalidArgument,
+                }
+            }
+
+            request_memory_write(
+                host_id.into(),
+                key,
+                ttl,
+                cranium_ffi::MemoryWriteValue::TextList(values),
+            )
+        }
+    };
+}
+
+/// Instantiates every memory write entry point for one host id type.
+macro_rules! impl_ffi_memory_writes_for_id_type {
+    (
+        $f64_name:ident,
+        $i64_name:ident,
+        $u64_name:ident,
+        $bool_name:ident,
+        $string_name:ident,
+        $string_list_name:ident,
+        $id_ty:ty
+    ) => {
+        impl_ffi_memory_write_scalar!($f64_name, $id_ty, f64, Float);
+        impl_ffi_memory_write_scalar!($i64_name, $id_ty, i64, Integer);
+        impl_ffi_memory_write_scalar!($u64_name, $id_ty, u64, Unsigned);
+        impl_ffi_memory_write_scalar!($bool_name, $id_ty, bool, Bool);
+        impl_ffi_memory_write_string!($string_name, $id_ty);
+        impl_ffi_memory_write_text_list!($string_list_name, $id_ty);
+    };
+}
+
+impl_ffi_memory_writes_for_id_type!(
+    cranium_memory_write_u64_f64,
+    cranium_memory_write_u64_i64,
+    cranium_memory_write_u64_u64,
+    cranium_memory_write_u64_bool,
+    cranium_memory_write_u64_string,
+    cranium_memory_write_u64_string_list,
+    u64
+);
+
+impl_ffi_memory_writes_for_id_type!(
+    cranium_memory_write_u32_f64,
+    cranium_memory_write_u32_i64,
+    cranium_memory_write_u32_u64,
+    cranium_memory_write_u32_bool,
+    cranium_memory_write_u32_string,
+    cranium_memory_write_u32_string_list,
+    u32
+);
+
+impl_ffi_memory_writes_for_id_type!(
+    cranium_memory_write_i64_f64,
+    cranium_memory_write_i64_i64,
+    cranium_memory_write_i64_u64,
+    cranium_memory_write_i64_bool,
+    cranium_memory_write_i64_string,
+    cranium_memory_write_i64_string_list,
+    i64
+);
+
+impl_ffi_memory_writes_for_id_type!(
+    cranium_memory_write_i32_f64,
+    cranium_memory_write_i32_i64,
+    cranium_memory_write_i32_u64,
+    cranium_memory_write_i32_bool,
+    cranium_memory_write_i32_string,
+    cranium_memory_write_i32_string_list,
+    i32
+);
+
 impl_ffi_methods_for_type!(
     cranium_request_spawn_u64, 
     cranium_request_despawn_u64, 
