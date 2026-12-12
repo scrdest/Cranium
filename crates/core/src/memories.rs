@@ -288,7 +288,10 @@ pub struct MemoryComponent(pub Memory);
 /// holds no belief under the key, or the belief it holds has expired. A caller can act on none of
 /// them differently, and collapsing them is what lets a component be created on the first write
 /// rather than on every spawn.
-pub fn believed<M: MemorySlotMarker>(
+///
+/// This does not consult credence or provenance - a stale-but-live belief reads the same as a fresh
+/// one. The name leaves room for a credence-aware read to take that distinction over later.
+pub fn get_memory<M: MemorySlotMarker>(
     memory: Option<&MemoryComponent>,
     key: impl Into<ReflectMapKey>,
     now: MemoryTick,

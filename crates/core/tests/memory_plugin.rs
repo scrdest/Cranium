@@ -15,7 +15,7 @@ use cranium_core::clock::{CraniumClock, CraniumClockPlugin};
 use cranium_core::memories::{
     Belief, Memory, MemoryComponent, MemoryDeadline, MemoryPlugin, MemorySlot, MemorySlotMarker,
     MemorySource, MemorySweepInterval, MemoryTick, MemoryTtl, RegisterMemorySlot, Timed,
-    believed,
+    get_memory,
 };
 use cranium_core::reflectmap::{ReflectMapTypeMarker, persistence::ReflectMapSave};
 use cranium_core::reflectmap::registry::ReflectMapMarkerRegistry;
@@ -273,15 +273,15 @@ fn a_belief_from_before_the_wrap_reads_as_unexpired_after_it() {
 
 #[test]
 fn an_ai_that_was_never_told_anything_believes_nothing() {
-    assert_eq!(believed::<EnemiesSlot>(None, "enemies", MemoryTick(0)), None);
+    assert_eq!(get_memory::<EnemiesSlot>(None, "enemies", MemoryTick(0)), None);
 }
 
 #[test]
-fn believed_collapses_absent_and_expired_into_the_same_answer() {
+fn get_memory_collapses_absent_and_expired_into_the_same_answer() {
     let memory = MemoryComponent(Memory::new());
 
     assert_eq!(
-        believed::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(0)),
+        get_memory::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(0)),
         None,
         "nothing was ever stored"
     );
@@ -291,11 +291,11 @@ fn believed_collapses_absent_and_expired_into_the_same_answer() {
         .write::<EnemiesSlot>("enemies".into(), sighting(1), MemoryTtl(5), MemoryTick(0));
 
     assert_eq!(
-        believed::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(4)),
+        get_memory::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(4)),
         Some(sighting(1))
     );
     assert_eq!(
-        believed::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(5)),
+        get_memory::<EnemiesSlot>(Some(&memory), "enemies", MemoryTick(5)),
         None,
         "the deadline has passed"
     );

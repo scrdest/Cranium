@@ -74,8 +74,9 @@ impl AsPawnRef for Entity {
 
 pub enum PawnRef {
     BevyEntity(Entity),
-    // TODO: A Cranium-native ID-to-Entity Registry
-    // CraniumPawnId(PawnId)
+    // A Cranium identity resolves through `CraniumEntityMap`. No variant is added yet because
+    // nothing produces a CraniumId-based pawn reference - the FFI speaks host ids, and the
+    // host-id to entity registry is what carries those.
     Custom(Box<dyn AsPawnRef>)
 }
 

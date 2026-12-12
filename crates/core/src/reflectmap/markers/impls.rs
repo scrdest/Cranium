@@ -7,6 +7,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use bevy::ecs::entity::Entity;
 use bevy::{platform::prelude::*, reflect::TypePath};
+use crate::ids::CraniumId;
 use crate::reflectmap::runtime::ReflectMapTypeMarker;
 use crate::types::*;
 
@@ -58,3 +59,5 @@ cranium_builtin_simple_type_marker!{EntityMarker, Entity}
 // `Vec<Entity>` and a `Vec<String>` are different storage shapes with different values inside.
 cranium_builtin_simple_type_marker!{EntityListMarker, Vec<Entity>}
 cranium_builtin_simple_type_marker!{StringListMarker, Vec<String>}
+cranium_builtin_simple_type_marker!{CraniumIdMarker, CraniumId}
+cranium_builtin_simple_type_marker!{CraniumIdListMarker, Vec<CraniumId>}

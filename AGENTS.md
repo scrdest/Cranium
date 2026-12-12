@@ -663,6 +663,36 @@ From `_localdocs/_notes.txt`, `_todos.txt`, `strategic_checklist.txt` plus branc
 
 ---
 
+### Known gaps (memory / identity round)
+
+- **Memories have no reader.** `believed` is called only from tests; no ContextFetcher and no
+  Consideration touches a `MemoryComponent`, so every registered slot is a write-only sink today.
+  The memory-reading ContextFetcher battery is the missing consumer.
+- **No C header.** `exports/` is empty: no cbindgen step, no `HOST_INTEGRATION.md`, no CI drift
+  check (`_localdocs/plan-4.3-host-surface.md` §4).
+- **No outbound `CraniumId` -> host id path.** A stored identity cannot be rendered back to a host.
+- **`CraniumHostIdMap` is never populated.** The host-id <-> entity registries remain the live
+  relation; the H/E/C loop is documented, not asserted.
+- **`CraniumTracked` is not attached at FFI spawn.** The marker is the documented obligation of any
+  spawn path that creates entities Cranium cannot recognise by type - it is not enforced.
+- **`CraniumIdAllocator` state is not persisted.** `next_index` and the free list are exposed and
+  documented, but nothing saves or restores them.
+- **No multi-key batch memory writes.** One key naming many entities is supported; many keys is not.
+- **No host-facing path to write `MemorySource::Fabricated` beliefs.**
+- **Senses are not a component.** Gameplay systems that query the world and produce memories are the
+  intended shape; the orphaned `senses.rs` draft has been deleted.
+- **GOAP does not exist.** The only `Goal`/`GoalSlot` in the tree is a reflectmap persistence test
+  fixture. Low priority, future addition.
+
+### Backlog carried in `_localdocs`
+
+Still open in `_todos.txt` / `strategic_checklist.txt`: gathering SmartObjects from the environment;
+parallelising trivially-parallel AI work; replacing clones with resource lookups; tests for
+Considerations/ContextFetchers doing world reads; a demo (ideally playable); decision payload as ID
+rather than String; DLL integratability; a Godot crate; smallvec and triomphe experiments; namespace
+registrations; multiple-AI decisions; `AiActionStateChanges` buffering races; passing SmartObjects
+through `AiDecisionRequested`.
+
 ## 10. Where to look first
 
 | I need to… | Go to |

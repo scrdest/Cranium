@@ -53,7 +53,9 @@ impl<I: HostIdType> ApiChannelsPlugin<I> {
 }
 
 
-// TODO: Remove the Into<NativeHostIdType> bound - currently needed because FFI types require NativeHostIdType.
+// The `Into<NativeHostIdType>` bound is what forces every entry point to speak `NativeHostIdType`, and
+// it is why the memory writers are concrete on that type rather than generic over `I`. Lifting it means
+// giving the FFI layer a per-`I` instantiation strategy, not merely dropping a bound.
 impl<I: HostIdType + 'static + Into<NativeHostIdType> + cranium_ffi::HostIdRender> Plugin for ApiChannelsPlugin<I> {
     fn build(&self, app: &mut App) {
         // Wire up the input channel...

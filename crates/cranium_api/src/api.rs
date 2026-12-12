@@ -944,6 +944,7 @@ macro_rules! impl_ffi_memory_write_host_id_list {
 macro_rules! impl_ffi_memory_writes_for_id_type {
     (
         $f64_name:ident,
+        $f32_name:ident,
         $i64_name:ident,
         $u64_name:ident,
         $bool_name:ident,
@@ -954,6 +955,7 @@ macro_rules! impl_ffi_memory_writes_for_id_type {
         $id_ty:ty
     ) => {
         impl_ffi_memory_write_scalar!($f64_name, $id_ty, f64, Float);
+        impl_ffi_memory_write_scalar!($f32_name, $id_ty, f32, Float32);
         impl_ffi_memory_write_scalar!($i64_name, $id_ty, i64, Integer);
         impl_ffi_memory_write_scalar!($u64_name, $id_ty, u64, Unsigned);
         impl_ffi_memory_write_scalar!($bool_name, $id_ty, bool, Bool);
@@ -966,6 +968,7 @@ macro_rules! impl_ffi_memory_writes_for_id_type {
 
 impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_u64_f64,
+    cranium_memory_write_u64_f32,
     cranium_memory_write_u64_i64,
     cranium_memory_write_u64_u64,
     cranium_memory_write_u64_bool,
@@ -978,6 +981,7 @@ impl_ffi_memory_writes_for_id_type!(
 
 impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_u32_f64,
+    cranium_memory_write_u32_f32,
     cranium_memory_write_u32_i64,
     cranium_memory_write_u32_u64,
     cranium_memory_write_u32_bool,
@@ -990,6 +994,7 @@ impl_ffi_memory_writes_for_id_type!(
 
 impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_i64_f64,
+    cranium_memory_write_i64_f32,
     cranium_memory_write_i64_i64,
     cranium_memory_write_i64_u64,
     cranium_memory_write_i64_bool,
@@ -1002,6 +1007,7 @@ impl_ffi_memory_writes_for_id_type!(
 
 impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_i32_f64,
+    cranium_memory_write_i32_f32,
     cranium_memory_write_i32_i64,
     cranium_memory_write_i32_u64,
     cranium_memory_write_i32_bool,

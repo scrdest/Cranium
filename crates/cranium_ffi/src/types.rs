@@ -194,6 +194,8 @@ pub enum MemoryWriteValue {
     Unsigned(u64),
     /// A float.
     Float(f64),
+    /// A single-precision float.
+    Float32(f32),
     /// A flag.
     Bool(bool),
     /// A string.

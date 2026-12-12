@@ -219,7 +219,7 @@ fn target_context_fetcher(
     positions: Query<&DemoPosition>,
     targets: Query<(Entity, &DemoPosition), With<DemoTarget>>,
 ) -> ContextFetcherOutputs {
-    let (ai, _pawn) = inputs.0;
+    let (ai, _pawn, _params) = inputs.0;
 
     let maybe_ai_pos = positions.get(ai).ok();
 

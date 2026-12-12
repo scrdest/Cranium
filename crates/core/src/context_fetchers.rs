@@ -15,6 +15,12 @@ use crate::types::{self, AiEntity, CraniumKvMap, CraniumRwLock, PawnEntityRef};
 use crate::identifiers::ContextFetcherIdentifier;
 
 
+/// The parameters an Action attached to a ContextFetcher, keyed by name.
+/// 
+/// Same shape as [`ConsiderationParams`](crate::considerations::ConsiderationParams), so an author
+/// writes both kinds of parameter the same way and a helper written for one works for the other.
+pub type ContextFetcherParams = crate::considerations::ConsiderationParams;
+
 /// Convenience type-alias for generic inputs piped into each ContextFetcher. 
 /// 
 /// You can use it to simply write `fn your_context_fetcher(params: ContextFetcherInputs, your_query:...`
@@ -23,6 +29,7 @@ use crate::identifiers::ContextFetcherIdentifier;
 /// This currently comprises:
 /// - Requesting AI - as Entity
 /// - Requesting AI's Pawn (controlled Entity) - as Entity
+/// - The parameters this Action attached to this ContextFetcher in its ActionSet
 /// 
 /// Changes to this interface will be considered semver-breaking once the core lib stabilizes.
 /// 
@@ -38,6 +45,7 @@ use crate::identifiers::ContextFetcherIdentifier;
 pub type ContextFetcherInputs = bevy::prelude::In<(
     AiEntity, 
     PawnEntityRef,
+    ContextFetcherParams,
 )>;
 
 /// Convenience type-alias for the output type required from a ContextFetcher System. 
@@ -202,6 +210,10 @@ pub struct ContextFetcherPlugin;
 
 impl Plugin for ContextFetcherPlugin {
     fn build(&self, app: &mut App) {
+        // The memory readers ship with the engine: an ActionTemplate naming one has to resolve
+        // without the application registering anything.
+        crate::memory_fetchers::register_memory_fetchers(app);
+
         app
             .init_resource::<ContextFetcherKeyToSystemMap>()
             .add_systems(Startup, reinit_cf_queries.in_set(schedule::CraniumSet::AiInit))

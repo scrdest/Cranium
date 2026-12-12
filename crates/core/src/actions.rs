@@ -100,6 +100,14 @@ pub struct ActionTemplate {
     #[cfg_attr(any(feature = "actionset_loader"), serde(rename="context_fetcher"))]
     pub context_fetcher_name: ContextFetcherIdentifier,
 
+    /// Parameters this Action passes to its ContextFetcher, keyed by name.
+    /// 
+    /// A ContextFetcher otherwise sees only the AI and its Pawn, so this is how an ActionSet tunes
+    /// one without the library knowing what that fetcher reads.
+    #[cfg_attr(any(feature = "actionset_loader"), serde(default, with = "crate::considerations::params_serde"))]
+    #[cfg_attr(feature = "schema", schemars(with = "alloc::collections::BTreeMap<String, crate::considerations::ParamValue>"))]
+    pub context_fetcher_params: crate::context_fetchers::ContextFetcherParams,
+
     /// Pack-qualified identity of this Action, e.g. `ruin:burn_mill`.
     /// 
     /// `name` is prose for humans and `action_key` names the Rust handler, so neither identifies
@@ -159,6 +167,9 @@ impl ActionTemplate {
             name: name,
             id: id,
             context_fetcher_name: context_fetcher_name.into(),
+            context_fetcher_params: crate::thread_safe_wrapper::ThreadSafeRef::new(
+                crate::types::CraniumKvMap::default(),
+            ),
             considerations: considerations,
             priority: priority,
             action_key: action_key.into(),
@@ -201,6 +212,32 @@ impl ActionTemplate {
     /// trusted by consumers, and a violated one costs a fallback at encode time.
     pub fn with_single_valued_context(mut self) -> Self {
         self.single_valued_context = true;
+        self
+    }
+
+    /// Attaches one parameter for this Action's ContextFetcher.
+    /// 
+    /// Same shape as [`ConsiderationData::with_param`], so an ActionSet tunes a fetcher and a
+    /// Consideration the same way.
+    pub fn with_context_fetcher_param<
+        KS: Into<String>,
+        PV: Into<crate::considerations::ParamValue>,
+    >(
+        mut self,
+        key: KS,
+        value: PV,
+    ) -> Self {
+        let mut params = crate::types::CraniumKvMap::<
+            String,
+            crate::considerations::ParamValue,
+        >::default();
+
+        for (name, existing) in self.context_fetcher_params.iter() {
+            params.insert(name.clone(), existing.clone());
+        }
+
+        params.insert(key.into(), value.into());
+        self.context_fetcher_params = crate::thread_safe_wrapper::ThreadSafeRef::new(params);
         self
     }
 

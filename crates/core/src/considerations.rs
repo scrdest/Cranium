@@ -125,7 +125,7 @@ pub type ConsiderationParams = crate::thread_safe_wrapper::ThreadSafeRef<
 
 /// Serde bridge for [`ConsiderationParams`], so ActionSets author a plain map.
 #[cfg(any(feature = "actionset_loader"))]
-mod params_serde {
+pub(crate) mod params_serde {
     use super::*;
 
     pub fn serialize<S: serde::Serializer>(
@@ -417,6 +417,10 @@ pub struct ConsiderationPlugin;
 
 impl Plugin for ConsiderationPlugin {
     fn build(&self, app: &mut App) {
+        // The memory scorers ship with the engine, for the same reason the memory fetchers do: an
+        // ActionSet naming one has to resolve without the application registering anything.
+        crate::memory_considerations::register_memory_considerations(app);
+        
         app
             .init_resource::<ConsiderationKeyToSystemMap>()
             .add_systems(Startup, reinit_consideration_queries.in_set(schedule::CraniumSet::AiInit))

@@ -64,8 +64,15 @@ fn run_context_fetcher(world: &World, ai: Entity) -> usize {
     // Cloned out of the resource first, so the World can be borrowed again below.
     let mut guard = system.write().expect("ContextFetcher lock");
 
+    let params = cranium_core::context_fetchers::ContextFetcherParams::new(
+        cranium_core::types::CraniumKvMap::<
+            String,
+            cranium_core::considerations::ParamValue,
+        >::default(),
+    );
+
     guard
-        .run_readonly((ai, None), world)
+        .run_readonly((ai, None, params), world)
         .expect("the ContextFetcher should run against an initialized World")
         .len()
 }

@@ -19,6 +19,14 @@
         "context_fetcher": {
           "type": "string"
         },
+        "context_fetcher_params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ParamValue"
+          },
+          "default": {},
+          "description": "Parameters this Action passes to its ContextFetcher, keyed by name.\n\nA ContextFetcher otherwise sees only the AI and its Pawn, so this is how an ActionSet tunes\none without the library knowing what that fetcher reads.",
+          "type": "object"
+        },
         "id": {
           "$ref": "#/$defs/ActionId",
           "default": "",

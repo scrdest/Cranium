@@ -216,7 +216,7 @@ pub(crate) struct MemoryWriteRequestMsg {
     pub(crate) key: String,
     /// How long the belief stays valid, in Cranium ticks.
     pub(crate) ttl: u64,
-    /// The believed value.
+    /// The value the host wrote.
     pub(crate) value: cranium_ffi::MemoryWriteValue,
 }
 
@@ -360,7 +360,7 @@ fn list_action_set_manifest(
 /// A System that applies host-written beliefs to the AI they name.
 ///
 /// The AI is looked up by host id, and its memory is created on the first write: an agent that
-/// was never told anything owns nothing, which is why `believed` treats a missing component and
+/// was never told anything owns nothing, which is why `get_memory` treats a missing component and
 /// a missing belief as the same answer. Writes are grouped per entity first, so two first-writes
 /// in one frame land in one memory instead of racing into two components.
 ///
@@ -1840,7 +1840,7 @@ mod memory_write_test {
     use super::*;
     use cranium_core::clock::CraniumClock;
     use cranium_core::ids::CraniumId;
-    use cranium_core::memories::{believed, MemoryComponent, MemoryTick};
+    use cranium_core::memories::{get_memory, MemoryComponent, MemoryTick};
     use crate::memory::U64Slot;
 
     fn test_app() -> (App, Entity) {
@@ -1884,7 +1884,7 @@ mod memory_write_test {
             .expect("the first write creates the memory");
 
         assert_eq!(
-            believed::<U64Slot>(Some(component), "threat", MemoryTick(0)),
+            get_memory::<U64Slot>(Some(component), "threat", MemoryTick(0)),
             Some(3)
         );
     }
@@ -1921,7 +1921,7 @@ mod memory_write_test {
             .expect("the write created the memory");
 
         assert_eq!(
-            believed::<crate::memory::CraniumIdSlot>(Some(component), "target", MemoryTick(0)),
+            get_memory::<crate::memory::CraniumIdSlot>(Some(component), "target", MemoryTick(0)),
             Some(other_id)
         );
     }
@@ -1942,7 +1942,7 @@ mod memory_write_test {
             .expect("both writes share the memory the first of them created");
 
         assert_eq!(
-            believed::<U64Slot>(Some(component), "threat", MemoryTick(0)),
+            get_memory::<U64Slot>(Some(component), "threat", MemoryTick(0)),
             Some(3)
         );
     }

@@ -465,6 +465,7 @@ fn run_decision_for_request(
                             (
                                 audience,
                                 maybe_pawn.clone().map(|p| p.to_entity()).flatten(),
+                                action_template.context_fetcher_params.clone(),
                             ),
                             world_ref,
                         )
