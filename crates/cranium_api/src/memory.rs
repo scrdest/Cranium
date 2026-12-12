@@ -60,6 +60,7 @@ host_memory_slot!{BoolSlot, bool, "A memory slot holding a [`bool`] the host wro
 host_memory_slot!{StringSlot, String, "A memory slot holding a [`String`] the host wrote."}
 host_memory_slot!{StringListSlot, Vec<String>, "A memory slot holding a list of [`String`]s the host wrote."}
 host_memory_slot!{CraniumIdSlot, CraniumId, "A memory slot holding the [`CraniumId`] a host id resolved to."}
+host_memory_slot!{CraniumIdListSlot, Vec<CraniumId>, "A memory slot holding the [`CraniumId`]s a list of host ids resolved to."}
 
 /// A value on its way into a memory: the wire shapes, minus the host's own vocabulary.
 ///
@@ -81,6 +82,8 @@ pub enum MemoryValue {
     TextList(Vec<String>),
     /// The entity a host id named, as Cranium knows it.
     Identity(CraniumId),
+    /// The entities a list of host ids named, as Cranium knows them.
+    IdentityList(Vec<CraniumId>),
 }
 
 /// Converts a write the host sent into the value that gets stored.
@@ -99,6 +102,17 @@ pub fn resolve(
         MemoryWriteValue::Text(value) => MemoryValue::Text(value.clone()),
         MemoryWriteValue::TextList(values) => MemoryValue::TextList(values.clone()),
         MemoryWriteValue::HostId(host_id) => MemoryValue::Identity(resolve(host_id)?),
+        MemoryWriteValue::HostIds(host_ids) => {
+            // All or nothing: a list is one belief, and recording only the ids that happened to
+            // resolve would state a set the host never sent.
+            let mut identities = Vec::with_capacity(host_ids.len());
+
+            for host_id in host_ids {
+                identities.push(resolve(host_id)?);
+            }
+
+            MemoryValue::IdentityList(identities)
+        }
     };
 
     Some(value)
@@ -145,6 +159,14 @@ pub fn apply_write(
         MemoryValue::Identity(value) => {
             memory.write_sourced::<CraniumIdSlot>(key, *value, source, confidence, ttl, now)
         }
+        MemoryValue::IdentityList(values) => memory.write_sourced::<CraniumIdListSlot>(
+            key,
+            values.clone(),
+            source,
+            confidence,
+            ttl,
+            now,
+        ),
     }
 }
 
@@ -161,7 +183,8 @@ pub fn register_host_memory_slots(app: &mut App) {
         .register_type::<bool>()
         .register_type::<String>()
         .register_type::<Vec<String>>()
-        .register_type::<CraniumId>();
+        .register_type::<CraniumId>()
+        .register_type::<Vec<CraniumId>>();
 
     app.register_memory_slot::<I64Slot>()
         .register_memory_slot::<U64Slot>()
@@ -169,7 +192,8 @@ pub fn register_host_memory_slots(app: &mut App) {
         .register_memory_slot::<BoolSlot>()
         .register_memory_slot::<StringSlot>()
         .register_memory_slot::<StringListSlot>()
-        .register_memory_slot::<CraniumIdSlot>();
+        .register_memory_slot::<CraniumIdSlot>()
+        .register_memory_slot::<CraniumIdListSlot>();
 }
 
 #[cfg(test)]
@@ -267,6 +291,29 @@ mod tests {
         let write = MemoryWriteValue::HostId(9u64.into());
 
         assert_eq!(resolve(&write, |_| None), None);
+    }
+
+    #[test]
+    fn a_list_of_host_ids_resolves_to_identities() {
+        let write = MemoryWriteValue::HostIds(alloc::vec![9u64.into(), 4u64.into()]);
+
+        let resolved = resolve(&write, |_| Some(identified(9)));
+
+        assert_eq!(
+            resolved,
+            Some(MemoryValue::IdentityList(alloc::vec![identified(9), identified(9)]))
+        );
+    }
+
+    /// A list is one belief: a single unresolvable id refuses the whole write rather than storing
+    /// a set the host never sent.
+    #[test]
+    fn a_list_with_one_unknown_host_id_resolves_to_nothing() {
+        let write = MemoryWriteValue::HostIds(alloc::vec![9u64.into(), 4u64.into()]);
+
+        let resolved = resolve(&write, |_| None);
+
+        assert_eq!(resolved, None);
     }
 
     #[test]

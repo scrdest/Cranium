@@ -204,6 +204,11 @@ pub enum MemoryWriteValue {
     ///
     /// Cranium resolves this to a CraniumId before storing it, so a memory never holds a host id.
     HostId(NativeHostIdType),
+    /// A list of entities, named by the host ids the host knows them by.
+    ///
+    /// Resolved as a whole: a list is one belief, and storing only the ids that happened to resolve
+    /// would state something the host did not.
+    HostIds(Vec<NativeHostIdType>),
 }
 
 /// An enum of all possible messages Cranium can receive from the outside world.

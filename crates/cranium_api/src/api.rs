@@ -898,6 +898,48 @@ macro_rules! impl_ffi_memory_write_host_id {
     };
 }
 
+/// Defines one entry point for a list of entities named by their host ids.
+///
+/// Cranium resolves every id to a CraniumId before storing anything: a memory holds identities,
+/// never the host's own vocabulary.
+macro_rules! impl_ffi_memory_write_host_id_list {
+    ($name:ident, $id_ty:ty) => {
+        /// Records a belief naming a list of entities, on the authority of the host.
+        ///
+        /// `values` must point at `count` readable host ids; the array is borrowed for the duration
+        /// of the call and never freed by Cranium. Ids are resolved to Cranium identities before
+        /// anything is stored, and a list naming an id Cranium does not know is refused whole -
+        /// storing the subset that resolved would state a set the host never sent.
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $name(
+            host_id: $id_ty,
+            key: FFIRawString,
+            ttl: u64,
+            values: *const $id_ty,
+            count: usize,
+        ) -> ApiStatus {
+            let key = match ingest_memory_key(key) {
+                Some(key) => key,
+                None => return ApiStatus::InvalidArgument,
+            };
+
+            let values = match unsafe { slice_from_raw(values, count) } {
+                Some(values) => values,
+                None => return ApiStatus::InvalidArgument,
+            };
+
+            request_memory_write(
+                host_id.into(),
+                key,
+                ttl,
+                cranium_ffi::MemoryWriteValue::HostIds(
+                    values.iter().map(|value| (*value).into()).collect(),
+                ),
+            )
+        }
+    };
+}
+
 /// Instantiates every memory write entry point for one host id type.
 macro_rules! impl_ffi_memory_writes_for_id_type {
     (
@@ -908,6 +950,7 @@ macro_rules! impl_ffi_memory_writes_for_id_type {
         $string_name:ident,
         $string_list_name:ident,
         $host_id_name:ident,
+        $host_ids_name:ident,
         $id_ty:ty
     ) => {
         impl_ffi_memory_write_scalar!($f64_name, $id_ty, f64, Float);
@@ -917,6 +960,7 @@ macro_rules! impl_ffi_memory_writes_for_id_type {
         impl_ffi_memory_write_string!($string_name, $id_ty);
         impl_ffi_memory_write_text_list!($string_list_name, $id_ty);
         impl_ffi_memory_write_host_id!($host_id_name, $id_ty);
+        impl_ffi_memory_write_host_id_list!($host_ids_name, $id_ty);
     };
 }
 
@@ -928,6 +972,7 @@ impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_u64_string,
     cranium_memory_write_u64_string_list,
     cranium_memory_write_u64_host_id,
+    cranium_memory_write_u64_host_id_list,
     u64
 );
 
@@ -939,6 +984,7 @@ impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_u32_string,
     cranium_memory_write_u32_string_list,
     cranium_memory_write_u32_host_id,
+    cranium_memory_write_u32_host_id_list,
     u32
 );
 
@@ -950,6 +996,7 @@ impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_i64_string,
     cranium_memory_write_i64_string_list,
     cranium_memory_write_i64_host_id,
+    cranium_memory_write_i64_host_id_list,
     i64
 );
 
@@ -961,6 +1008,7 @@ impl_ffi_memory_writes_for_id_type!(
     cranium_memory_write_i32_string,
     cranium_memory_write_i32_string_list,
     cranium_memory_write_i32_host_id,
+    cranium_memory_write_i32_host_id_list,
     i32
 );
 
