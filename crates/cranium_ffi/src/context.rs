@@ -108,6 +108,14 @@ impl ContextFormat {
 /// not have to reason about it.
 pub const BLOB_FORMAT_TEXT: u16 = u16::MAX;
 
+/// The tag a serialised allocator state travels under.
+/// 
+/// Like [`BLOB_FORMAT_TEXT`], kept out of [`ContextFormat`] on purpose: an id watermark and its
+/// recycled indices are not a `Context` encoding, and a host negotiating context formats should not
+/// have to reason about them. The layout is fixed and versioned by its own module; see
+/// [`crate::ids_state`].
+pub const BLOB_FORMAT_IDS_STATE: u16 = u16::MAX - 1;
+
 /// Whether Cranium should serialize the `Context` at all.
 /// 
 /// A host that only needs the action key should set [`ContextFfiMode::None`]: it then pays nothing, 

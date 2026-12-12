@@ -255,6 +255,21 @@ impl BlobStore {
         Self::store_with_format(bytes, len, format.tag())
     }
 
+    /// Stores an opaque Cranium payload under a Cranium-defined format tag.
+    /// 
+    /// For payloads that are not `Context`s and not text, so they have no [`ContextFormat`] of their
+    /// own - see [`BLOB_FORMAT_TEXT`](crate::context::BLOB_FORMAT_TEXT) for the same reasoning. The
+    /// tag is what lets a host tell the kinds apart without guessing from the bytes.
+    pub fn store_tagged(bytes: Vec<u8>, format: u16) -> BlobHandle {
+        if bytes.is_empty() {
+            return BlobHandle::NONE;
+        }
+
+        let len = bytes.len();
+
+        Self::store_with_format(bytes, len, format)
+    }
+
     /// Stores a string as a text blob, for error messages and the like.
     /// 
     /// The bytes are NUL-terminated even though the length is explicit, so a C host can use it as a 

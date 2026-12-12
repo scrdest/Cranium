@@ -319,6 +319,29 @@ pub enum ApiInMsg {
     RequestActionSetManifest {
         request_key: RequestKey,
     },
+
+    /// Asks for the allocator state, so the host can persist it.
+    /// 
+    /// Answered with [`ApiOutMsg::IdStateSaved`]: the watermark, how many recycled indices travel,
+    /// and the payload as a blob under
+    /// [`BLOB_FORMAT_IDS_STATE`](crate::context::BLOB_FORMAT_IDS_STATE). Persisting the watermark
+    /// alone is legitimate - that is safe resume, and it costs only the wasted slots.
+    SaveIdState {
+        request_key: RequestKey,
+    },
+
+    /// Continues minting from state the host saved earlier.
+    /// 
+    /// `bytes` is the payload [`ApiOutMsg::IdStateSaved`] handed out, passed back verbatim. Empty
+    /// `bytes` is safe resume: the watermark applies and nothing is recycled. A payload this build
+    /// cannot read is refused rather than reinterpreted, and the watermark is honoured regardless.
+    RestoreIdState {
+        /// The watermark the host persisted.
+        next_index: u32,
+        /// The saved payload, or empty for a watermark-only restore.
+        bytes: Vec<u8>,
+        request_key: RequestKey,
+    },
 }
 
 /// A repr(C) enum of all possible things Cranium will message about externally. 
@@ -429,6 +452,32 @@ pub enum ApiOutMsg {
         version: u32,
         content_hash: u64,
         action_count: u32,
+    },
+
+    /// The allocator state, for the host to persist.
+    /// 
+    /// `recycled` says how many indices the payload carries; `state.is_none()` means this world has
+    /// no allocator to report. The host reads the bytes it is pointed at, then calls
+    /// `cranium_blob_release`.
+    IdStateSaved {
+        next_index: u32,
+        recycled: u32,
+        state: FfiBlob,
+        request_key: RequestKey,
+    },
+
+    /// The state now in force after a restore.
+    /// 
+    /// `accepted` is false when the payload was refused - a foreign version, a truncated body - in
+    /// which case `next_index` reflects a watermark-only restore. `dropped` counts the payload's
+    /// entries the allocator discarded as unusable, so a host can tell a clean load from one that
+    /// silently lost recycling entries.
+    IdStateRestored {
+        next_index: u32,
+        recycled: u32,
+        dropped: u32,
+        accepted: bool,
+        request_key: RequestKey,
     },
 
 }
@@ -589,6 +638,24 @@ pub enum StagedApiOutMsg {
         action_count: u32,
     },
 
+    /// The allocator state, already encoded and stored: the handler is the last place holding the
+    /// allocator, so it encodes there and passes only a handle along the channel.
+    IdStateSaved {
+        next_index: u32,
+        recycled: u32,
+        state: crate::context::BlobHandle,
+        request_key: RequestKey,
+    },
+
+    /// The state now in force after a restore; see [`ApiOutMsg::IdStateRestored`].
+    IdStateRestored {
+        next_index: u32,
+        recycled: u32,
+        dropped: u32,
+        accepted: bool,
+        request_key: RequestKey,
+    },
+
 }
 
 impl Into<ApiOutMsg> for StagedApiOutMsg {
@@ -615,6 +682,18 @@ impl Into<ApiOutMsg> for StagedApiOutMsg {
 
             Self::ContextFfiNegotiated { format, mode, supported_mask } => {
                 ApiOutMsg::ContextFfiNegotiated { format, mode, supported_mask }
+            },
+            Self::IdStateSaved { next_index, recycled, state, request_key } => {
+                ApiOutMsg::IdStateSaved {
+                    next_index,
+                    recycled,
+                    // Resolved at hand-off, like every other payload handle.
+                    state: state.resolve(),
+                    request_key,
+                }
+            },
+            Self::IdStateRestored { next_index, recycled, dropped, accepted, request_key } => {
+                ApiOutMsg::IdStateRestored { next_index, recycled, dropped, accepted, request_key }
             },
             Self::HostActionIdRegistered { host_id, request_key } => {
                 ApiOutMsg::HostActionIdRegistered { host_id, request_key }

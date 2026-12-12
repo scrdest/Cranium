@@ -17,6 +17,7 @@ mod types;
 pub mod context;
 pub mod blob;
 pub mod ffi_trait;
+pub mod ids_state;
 pub(crate) mod host_id;
 pub mod status;
 

@@ -185,13 +185,145 @@ impl CraniumIdAllocator {
         &self.free
     }
 
-    /// Continues minting from saved state.
+    /// Continues minting from a bare `(next_index, free_list)` pair.
     ///
-    /// Indices below 1 are not a meaningful place to resume from, so the requested value is raised
-    /// to the first valid index.
-    pub fn resume_from(&mut self, next_index: u32, free_list: Vec<(u32, u32)>) {
-        self.next_index = next_index.max(1);
-        self.free = free_list;
+    /// The same path as [`CraniumIdAllocator::restore`], with the same validation; prefer that one
+    /// when the state came from [`CraniumIdAllocator::snapshot`].
+    pub fn resume_from(&mut self, next_index: u32, free_list: Vec<(u32, u32)>) -> usize {
+        self.restore(CraniumIdAllocatorState {
+            next_index,
+            free_list,
+        })
+    }
+
+    /// Captures the state worth persisting.
+    pub fn snapshot(&self) -> CraniumIdAllocatorState {
+        CraniumIdAllocatorState {
+            next_index: self.next_index,
+            free_list: self.free.clone(),
+        }
+    }
+
+    /// Continues from captured state, discarding anything that could only cause a collision.
+    ///
+    /// A free-list entry survives only if its index is a real one below `next_index` and no other
+    /// entry claims the same index. A duplicate would hand one index to two agents - the second
+    /// mint would reuse the first holder's generation and produce an identical id - and an index at
+    /// or past `next_index` is either corrupt or came from a save newer than its own counter.
+    ///
+    /// Dropping entries is survivable by construction: a slot that is never reused wastes an index,
+    /// while a slot reused twice silently merges two identities.
+    pub fn restore(&mut self, state: CraniumIdAllocatorState) -> usize {
+        let next_index = state.next_index.max(1);
+        let mut free: Vec<(u32, u32)> = Vec::with_capacity(state.free_list.len());
+        let mut dropped = 0usize;
+
+        for (index, generation) in state.free_list {
+            if index == 0 || index >= next_index {
+                dropped += 1;
+                continue;
+            }
+
+            match free.iter_mut().find(|(claimed, _)| *claimed == index) {
+                Some(entry) => {
+                    // Keep the later generation: reusing the slot at an older one is precisely what
+                    // lets a stale id resolve to the new holder.
+                    if generation > entry.1 {
+                        entry.1 = generation;
+                    }
+
+                    dropped += 1;
+                }
+                None => free.push((index, generation)),
+            }
+        }
+
+        self.next_index = next_index;
+        self.free = free;
+
+        dropped
+    }
+
+    /// Raises the counter past an id that already exists, and takes its index out of the free list.
+    ///
+    /// Adopting an id from a component hands the allocator knowledge it may not have had - most
+    /// commonly when entities restore before the allocator state does. Without this the next mint
+    /// would hand out an index that is already live, and two agents would share an identity.
+    pub fn observe_existing(&mut self, id: CraniumId) {
+        let index = id.index();
+
+        if index >= self.next_index {
+            self.next_index = index.saturating_add(1);
+        }
+
+        self.free.retain(|(freed, _)| *freed != index);
+    }
+}
+
+/// The allocator state worth persisting.
+///
+/// Two fields carry everything: where the never-used indices begin, and which indices are waiting
+/// to be reused with which generation. Restoring both keeps a reloaded session minting and
+/// recycling exactly as the previous one did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Reflect)]
+#[cfg_attr(
+    feature = "reflectmap_persistence",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct CraniumIdAllocatorState {
+    /// The next never-used index.
+    pub next_index: u32,
+
+    /// The recycled indices, as `(index, generation)` pairs.
+    pub free_list: Vec<(u32, u32)>,
+}
+
+impl CraniumIdAllocatorState {
+    /// How many recycled indices this state carries.
+    /// 
+    /// A host that persists only the watermark still has a usable state; this is what it skips.
+    pub fn recycled_count(&self) -> usize {
+        self.free_list.len()
+    }
+
+    /// Copies the recycled indices into two caller-provided buffers, returning how many were
+    /// written.
+    /// 
+    /// Parallel arrays rather than a pair type: the same shape crosses an FFI boundary without a
+    /// struct layout for both sides to agree on. A buffer that is too short receives what fits and
+    /// learns the full length from [`CraniumIdAllocatorState::recycled_count`], which is why a
+    /// truncation here is reported rather than silently accepted.
+    pub fn write_free_list(&self, indices: &mut [u32], generations: &mut [u32]) -> usize {
+        let count = self
+            .free_list
+            .len()
+            .min(indices.len())
+            .min(generations.len());
+
+        for (slot, (index, generation)) in self.free_list.iter().take(count).enumerate() {
+            indices[slot] = *index;
+            generations[slot] = *generation;
+        }
+
+        count
+    }
+
+    /// Rebuilds a state from parallel arrays, as written by
+    /// [`CraniumIdAllocatorState::write_free_list`].
+    /// 
+    /// `count` of zero is a legitimate state, not a missing one: it says the host persisted the
+    /// watermark alone, and the reload simply stops recycling for a while.
+    pub fn from_parts(next_index: u32, indices: &[u32], generations: &[u32]) -> Self {
+        let free_list = indices
+            .iter()
+            .zip(generations.iter())
+            .map(|(index, generation)| (*index, *generation))
+            .collect();
+
+        Self {
+            next_index,
+            free_list,
+        }
     }
 }
 
@@ -506,17 +638,24 @@ pub fn maintain_cranium_ids(
     >,
     identified: Query<(Entity, &CraniumId)>,
 ) {
+    // Adoptions run first: an entity that rehydrated with an id is proof that the index is live, and
+    // the allocator has to learn that before it mints anything. A host that persisted a watermark
+    // but an older free list can otherwise be handed an index that a restored entity already holds.
+    for (entity, id) in &identified {
+        // An id that arrived with its entity is authoritative: the allocator moves past it rather
+        // than possibly minting the same index again.
+        allocator.observe_existing(*id);
+
+        if map.id_of(entity) != Some(*id) {
+            map.insert(*id, entity);
+        }
+    }
+
     for entity in &unidentified {
         let id = allocator.mint();
 
         commands.entity(entity).insert(id);
         map.insert(id, entity);
-    }
-
-    for (entity, id) in &identified {
-        if map.id_of(entity) != Some(*id) {
-            map.insert(*id, entity);
-        }
     }
 }
 
@@ -544,6 +683,139 @@ mod tests {
 
     fn id(index: u32) -> CraniumId {
         CraniumId::from_index_and_generation(index, 0)
+    }
+
+    #[test]
+    fn a_snapshot_keeps_recycling_across_a_reload() {
+        let mut before = CraniumIdAllocator::default();
+
+        before.mint();
+        let second = before.mint();
+        before.free(second);
+
+        let state = before.snapshot();
+
+        let mut after = CraniumIdAllocator::default();
+
+        assert_eq!(after.restore(state), 0, "nothing in the state is unusable");
+
+        let reused = after.mint();
+
+        assert_eq!(reused.index(), second.index());
+        assert_eq!(reused.generation(), second.generation() + 1);
+    }
+
+    /// One index on the free list twice would be handed out twice, and the second holder would get
+    /// the first holder's id.
+    #[test]
+    fn the_same_index_cannot_be_freed_twice_in_a_restored_state() {
+        let mut allocator = CraniumIdAllocator::default();
+
+        let dropped = allocator.restore(CraniumIdAllocatorState {
+            next_index: 3,
+            free_list: Vec::from([(1, 0), (1, 4)]),
+        });
+
+        assert_eq!(dropped, 1);
+        assert_eq!(allocator.free_list(), &[(1, 4)], "the later generation survives");
+
+        let reused = allocator.mint();
+
+        assert_eq!(reused.index(), 1);
+        assert_eq!(reused.generation(), 5);
+    }
+
+    #[test]
+    fn a_free_entry_past_the_counter_is_discarded() {
+        let mut allocator = CraniumIdAllocator::default();
+
+        let dropped = allocator.restore(CraniumIdAllocatorState {
+            next_index: 2,
+            free_list: Vec::from([(1, 0), (7, 0), (0, 0)]),
+        });
+
+        assert_eq!(dropped, 2);
+        assert_eq!(allocator.free_list(), &[(1, 0)]);
+    }
+
+    /// A restored entity can arrive before the allocator state does, so adoption has to move the
+    /// counter rather than let the next mint collide with an id that is already live.
+    #[test]
+    fn adopting_an_existing_id_moves_the_counter_past_it() {
+        let mut allocator = CraniumIdAllocator::default();
+
+        allocator.observe_existing(id(9));
+
+        assert_eq!(allocator.next_index(), 10);
+        assert_eq!(allocator.mint(), id(10));
+    }
+
+    /// The pair buffers survive a round trip unchanged, so a host can hand back exactly what it was
+    /// given.
+    #[test]
+    fn the_free_list_survives_a_buffer_round_trip() {
+        let state = CraniumIdAllocatorState {
+            next_index: 6,
+            free_list: Vec::from([(2, 1), (4, 3)]),
+        };
+
+        assert_eq!(state.recycled_count(), 2);
+
+        let mut indices = [0u32; 2];
+        let mut generations = [0u32; 2];
+
+        assert_eq!(state.write_free_list(&mut indices, &mut generations), 2);
+        assert_eq!(indices, [2, 4]);
+        assert_eq!(generations, [1, 3]);
+
+        let rebuilt = CraniumIdAllocatorState::from_parts(6, &indices, &generations);
+
+        assert_eq!(rebuilt, state);
+    }
+
+    /// A short buffer gets what fits; the caller learns the true length separately rather than being
+    /// told a comfortable lie.
+    #[test]
+    fn a_short_buffer_is_written_as_far_as_it_goes() {
+        let state = CraniumIdAllocatorState {
+            next_index: 6,
+            free_list: Vec::from([(2, 1), (4, 3), (5, 0)]),
+        };
+
+        let mut indices = [0u32; 2];
+        let mut generations = [0u32; 2];
+
+        assert_eq!(state.write_free_list(&mut indices, &mut generations), 2);
+        assert_eq!(state.recycled_count(), 3);
+    }
+
+    /// The hybrid's hazard: a watermark from one save with a free list from an older one. The stale
+    /// entry names an index that has since gone live, so adoption has to withdraw it before anything
+    /// mints.
+    #[test]
+    fn a_stale_free_list_cannot_hand_out_a_live_index() {
+        let mut allocator = CraniumIdAllocator::default();
+
+        // Index 1 was free when the free list was written, and is live again now.
+        allocator.restore(CraniumIdAllocatorState {
+            next_index: 2,
+            free_list: Vec::from([(1, 0)]),
+        });
+
+        allocator.observe_existing(id(1));
+
+        assert_eq!(allocator.mint().index(), 2, "the live index is not reissued");
+    }
+
+    #[test]
+    fn adopting_an_id_takes_its_index_out_of_circulation() {
+        let mut allocator = CraniumIdAllocator::default();
+
+        allocator.free(id(1));
+        allocator.observe_existing(id(1));
+
+        assert!(allocator.free_list().is_empty());
+        assert_eq!(allocator.mint().index(), 2, "the recycled slot is live again");
     }
 
     #[test]

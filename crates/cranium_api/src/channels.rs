@@ -471,6 +471,9 @@ pub(crate) fn process_input_messages(
     // and the inbound channel is always `NativeHostIdType`. An app that declared a custom host-ID
     // type therefore has no map here - and would have had no ActionChosen output to fill anyway.
     mut host_action_ids: Option<ResMut<HostActionIdMap<NativeHostIdType>>>,
+    // Optional for the same reason: a world without the id plugin has no allocator to save or
+    // restore, and saying so is better than reporting a state that would restart the index space.
+    mut id_allocator: Option<ResMut<cranium_core::ids::CraniumIdAllocator>>,
 ) {
     in_channel.receiver.try_iter().enumerate().for_each(|(i, msg)| {
         #[cfg(feature = "logging")]
@@ -499,6 +502,79 @@ pub(crate) fn process_input_messages(
                     supported_mask: cranium_ffi::ContextFormat::supported_mask(),
                 }));
             },
+
+            ApiInMsg::SaveIdState { request_key } => {
+                match id_allocator.as_deref_mut() {
+                    Some(allocator) => {
+                        let state = allocator.snapshot();
+
+                        message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::IdStateSaved {
+                            next_index: state.next_index,
+                            recycled: state.recycled_count() as u32,
+                            state: cranium_ffi::ids_state::store(&state),
+                            request_key,
+                        }));
+                    }
+                    None => {
+                        #[cfg(feature = "logging")]
+                        log::error!("SaveIdState requested, but this world has no CraniumIdAllocator.");
+
+                        message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::IdStateSaved {
+                            next_index: 0,
+                            recycled: 0,
+                            state: cranium_ffi::context::BlobHandle::NONE,
+                            request_key,
+                        }));
+                    }
+                }
+            }
+
+            ApiInMsg::RestoreIdState { next_index, bytes, request_key } => {
+                // Empty bytes are safe resume, not a missing payload: the watermark still applies and
+                // nothing is recycled. A payload this build cannot read is refused the same way -
+                // degraded to the watermark rather than to an index space starting over underneath
+                // ids that are already live.
+                let decoded = if bytes.is_empty() {
+                    Some(cranium_core::ids::CraniumIdAllocatorState::from_parts(next_index, &[], &[]))
+                } else {
+                    cranium_ffi::ids_state::decode(&bytes)
+                };
+
+                let mut accepted = decoded.is_some();
+                let mut dropped = 0usize;
+
+                if let Some(allocator) = id_allocator.as_deref_mut() {
+                    let state = decoded.unwrap_or_else(|| {
+                        cranium_core::ids::CraniumIdAllocatorState::from_parts(next_index, &[], &[])
+                    });
+
+                    dropped = allocator.restore(state);
+                } else {
+                    accepted = false;
+                }
+
+                #[cfg(feature = "logging")]
+                if !accepted {
+                    log::error!(
+                        "RestoreIdState - refused ({} bytes of payload); {} entries dropped.",
+                        bytes.len(),
+                        dropped,
+                    );
+                }
+
+                let (in_force, recycled) = match id_allocator.as_deref() {
+                    Some(allocator) => (allocator.next_index(), allocator.free_list().len() as u32),
+                    None => (0, 0),
+                };
+
+                message_queue.write(QueuedApiOutMessage(StagedApiOutMsg::IdStateRestored {
+                    next_index: in_force,
+                    recycled,
+                    dropped: dropped as u32,
+                    accepted,
+                    request_key,
+                }));
+            }
 
             ApiInMsg::RegisterHostActionId { action_key, host_id, request_key } => {
                 register_host_action_id(

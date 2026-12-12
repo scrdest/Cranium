@@ -322,6 +322,38 @@ pub fn request_action_set_manifest(request_key: RequestKey) -> ApiStatus {
     channels::send_inbound(ApiInMsg::RequestActionSetManifest { request_key })
 }
 
+/// Asks for the id allocator state, so the host can persist it.
+/// 
+/// Answered by `IdStateSaved`, correlated by `request_key`. The recycled indices arrive as a blob the
+/// host reads and then releases, like any other payload. Persisting only the watermark is a legal
+/// choice: that is safe resume, and it costs nothing but the indices it stops recycling.
+pub fn save_id_state(request_key: RequestKey) -> ApiStatus {
+    channels::send_inbound(ApiInMsg::SaveIdState { request_key })
+}
+
+/// Continues minting from state the host saved earlier.
+/// 
+/// `bytes` may be null when `len` is zero, which restores the watermark alone. A payload this build
+/// cannot read is refused rather than reinterpreted, and the watermark is honoured regardless, so a
+/// refused payload degrades to safe resume instead of restarting the index space.
+pub fn restore_id_state(
+    next_index: u32,
+    bytes: *const u8,
+    len: usize,
+    request_key: RequestKey,
+) -> ApiStatus {
+    let payload = match unsafe { slice_from_raw(bytes, len) } {
+        Some(slice) => slice.to_vec(),
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    channels::send_inbound(ApiInMsg::RestoreIdState {
+        next_index,
+        bytes: payload,
+        request_key,
+    })
+}
+
 pub fn request_decision<I: Into<NativeHostIdType>>(host_id: I, request_key: RequestKey) -> ApiStatus {
     // As a UX convenience, querying AIs is treated as a heartbeat signal too.
     SHOULD_HEARTBEAT.store(true, atomic::Ordering::Release);
@@ -529,6 +561,29 @@ pub extern "C" fn cranium_write_context_ffi_preferences(format: u16, mode: u16) 
 #[unsafe(no_mangle)]
 pub extern "C" fn cranium_list_host_actions(request_key: RequestKey) -> ApiStatus {
     list_host_actions(request_key)
+}
+
+/// Asks for the id allocator state; see [`save_id_state`].
+/// 
+/// Answered on the outbound channel by `IdStateSaved`, carrying the watermark and a payload handle
+/// the host releases once it has persisted the bytes.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_ids_save(request_key: RequestKey) -> ApiStatus {
+    save_id_state(request_key)
+}
+
+/// Restores a previously saved id allocator state; see [`restore_id_state`].
+/// 
+/// `bytes` is the payload `IdStateSaved` handed out, passed back verbatim, and may be null with
+/// `len` zero to restore the watermark alone. Answered by `IdStateRestored`.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_ids_restore(
+    next_index: u32,
+    bytes: *const u8,
+    len: usize,
+    request_key: RequestKey,
+) -> ApiStatus {
+    restore_id_state(next_index, bytes, len, request_key)
 }
 
 
