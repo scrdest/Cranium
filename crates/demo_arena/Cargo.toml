@@ -1,0 +1,40 @@
+[package]
+name = "cranium-demo-arena"
+description = "A small worked example of Cranium: teams of agents fighting for survival in a walled arena."
+version = "0.4.0"
+edition = "2024"
+license = "MPL-2.0"
+keywords = ["ai", "gamedev", "utility-ai", "bevy"]
+categories = ["game-development"]
+repository = "https://github.com/scrdest/Cranium"
+publish = false
+
+[[bin]]
+name = "arena"
+path = "src/main.rs"
+
+[dependencies]
+# The demo uses the full engine rather than the ECS half, because it draws: a window, a 2D camera,
+# and one sprite per grid cell. `2d` is Bevy's own bundle for exactly that - renderer, sprite
+# pipeline, windowing - without the 3D, audio or gamepad machinery.
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "debug"] }
+
+[dependencies.cranium-core]
+version = "0.4.0"
+path = "../core"
+
+[dependencies.cranium-bevy-plugin]
+version = "0.4.0"
+path = "../bevy_plugin"
+# The ActionSet arrives as an asset, not as code: the loader and its RON backend come through
+# the plugin; the loader crate is a direct dependency so the demo can send a load request.
+features = ["include_actionset_loader", "ron_support"]
+
+[dependencies.cranium-actionset-loader]
+version = "0.4.0"
+path = "../actionset_loader"
+
+[features]
+default = ["logging"]
+
+logging = ["cranium-core/logging"]

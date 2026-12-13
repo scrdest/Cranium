@@ -1,0 +1,77 @@
+// The demo AI menu, as data rather than code.
+//
+// Every name here is a key registered by the demo Rust: Actions are the verbs, Considerations
+// are the metrics. Priorities say a shot in hand beats a walk, and being hurt beats closing.
+ActionSet(
+    name: "arena::ArenaActions",
+    actions: [
+        ActionTemplate(
+            action_key: "arena::Shoot",
+            name: "Shoot",
+            context_fetcher: "arena::NearestEnemy",
+            priority: 2.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::CanShoot",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+        ActionTemplate(
+            action_key: "arena::TakeCover",
+            name: "TakeCover",
+            context_fetcher: "arena::NearestEnemy",
+            priority: 1.5,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Exposure",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+        ActionTemplate(
+            action_key: "arena::Search",
+            name: "Search",
+            context_fetcher: "arena::RememberedEnemies",
+            priority: 0.5,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Hunting",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),        ActionTemplate(
+            action_key: "arena::Wander",
+            name: "Wander",
+            context_fetcher: "arena::IdleSelf",
+            priority: 0.1,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Always",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),        ActionTemplate(
+            action_key: "arena::Advance",
+            name: "Advance",
+            context_fetcher: "arena::NearestEnemy",
+            priority: 1.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::DistanceToTarget",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+    ],
+)

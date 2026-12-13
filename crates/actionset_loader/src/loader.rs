@@ -358,8 +358,12 @@ pub struct ActionSetAssetPlugin<B: ActionSetLoaderBackend>(PhantomData<B>);
 
 impl<B: ActionSetLoaderBackend + Default> cranium_core::bevy::app::Plugin for ActionSetAssetPlugin<B> {
     fn build(&self, app: &mut cranium_core::bevy::app::App) {
+        if !app.is_plugin_added::<AssetPlugin>() {
+            // This is a stock Bevy plugin that may be added by DefaultPlugins, so we need to check.
+            app.add_plugins(AssetPlugin::default());
+        }
+
         app
-        .add_plugins(AssetPlugin::default())
         .init_resource::<ActionSetHandles>()
         .init_asset::<ActionSet>()
         .init_asset_loader::<ActionSetLoader<B>>()
