@@ -10,7 +10,17 @@ use crate::{TriviallyFFIReadable, context::FfiBlob, host_id::NativeHostIdType};
 // We need this import or Cargo complains about panic unwinding vOv
 use cranium_core::bevy::{platform::sync::Arc, prelude::*};
 
-pub type RequestKey = cranium_core::types::RequestKey;
+/// The key a host correlates a reply with, on both channels.
+/// 
+/// Spelled out rather than re-exported from core because cbindgen resolves aliases through source it
+/// has parsed, and an alias whose definition it cannot see reaches the C header as
+/// `typedef RequestKey RequestKey;` - which no compiler accepts. Parsing the crate that owns the
+/// definition is not an option either: cbindgen panics on that crate's generic containers.
+/// 
+/// The check below fails to compile if core's key type ever stops being a `u64`.
+pub type RequestKey = u64;
+
+const _: fn(cranium_core::types::RequestKey) -> RequestKey = |key| key;
 
 /// Alias for the standard Cranium representation of string data across FFI boundaries. 
 /// This is the thing Cranium's DLL/SO interfaces consume directly.

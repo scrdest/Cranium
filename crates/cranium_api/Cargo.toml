@@ -22,6 +22,10 @@ serde = { version = "1.0.219", features = ["derive"] }
 serde_json = {version = ">=1.0, <2.0",optional = false}
 
 [dev-dependencies]
+# The C header is an artefact of the FFI surface, so it is generated rather than written by hand.
+# A dev-dependency rather than a tool the developer installs: `cargo test` then checks the committed
+# header against the source, on any machine, with no setup step to forget.
+cbindgen = "0.29"
 
 [features]
 default = ["std", "logging", "debug"]

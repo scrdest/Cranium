@@ -586,218 +586,749 @@ pub extern "C" fn cranium_ids_restore(
     restore_id_state(next_index, bytes, len, request_key)
 }
 
-
 // One of the great joys of C is that we have no generics, so we need to implement a wrapper function 
 // for every single one of the types that we want to support. This macro automates that somewhat, making 
 // it easier to add new supported types or functions in the future.
 // 
 // It currently requires writing out the names of all the implemented functions, as I couldn't be bothered 
 // to add in `paste` as a dependency and I kind of like the explicitness. 
-macro_rules! impl_ffi_methods_for_type {
-    (
-        $spawn_name:ident, 
-        $despawn_name:ident, 
-        $spawn_batch_name:ident, 
-        $despawn_batch_name:ident, 
-        $decision_name:ident, 
-        $decision_batch_name:ident, 
-        $register_name:ident,
-        $unregister_name:ident,
-        $register_batch_name:ident,
-        $unregister_batch_name:ident,
-        $ty:ty
-    ) => {
-        /// Requests a spawn (or an update) of one host entity.
-        /// 
-        /// `components` is a nul-terminated JSON-ish Components spec; Cranium copies it during the
-        /// call, so the host may free it as soon as this returns.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $spawn_name(
-            host_id: $ty, 
-            components: FFIRawString, 
-            request_key: RequestKey
-        ) -> ApiStatus {
-            match ingest_components(components) {
-                Some(components) => request_spawn(host_id, components, request_key),
-                None => ApiStatus::InvalidArgument,
-            }
-        }
-        
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $despawn_name(host_id: $ty, request_key: RequestKey) -> ApiStatus {
-            request_despawn(host_id, request_key)
-        }
-        
-        /// Requests spawns/updates for a batch of host entities.
-        /// 
-        /// `items` must point at `count` readable values; the array is borrowed for the duration of
-        /// the call and never freed by Cranium. `out_queued` may be null, or point at a `u64` that
-        /// receives how many items were accepted (see [`request_spawn_batch`]).
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $spawn_batch_name(
-            items: *const FFISpawnRequest<$ty>,
-            count: usize,
-            request_key: RequestKey,
-            out_queued: *mut u64,
-        ) -> ApiStatus {
-            let items = match unsafe { slice_from_raw(items, count) } {
-                Some(items) => items,
-                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
-            };
+/// Requests a spawn (or an update) of one host entity.
+/// 
+/// `components` is a nul-terminated JSON-ish Components spec; Cranium copies it during the
+/// call, so the host may free it as soon as this returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_u64(
+    host_id: u64, 
+    components: FFIRawString, 
+    request_key: RequestKey
+) -> ApiStatus {
+    match ingest_components(components) {
+        Some(components) => request_spawn(host_id, components, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
 
-            // A batch stops at the first item that cannot be read, which is what makes the reported
-            // count double as the position of the offending item.
-            let mut parsed = Vec::new();
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_u64(host_id: u64, request_key: RequestKey) -> ApiStatus {
+    request_despawn(host_id, request_key)
+}
 
-            for item in items {
-                match ingest_components(item.components) {
-                    Some(components) => parsed.push((item.host_id.clone(), components)),
-                    None => break,
-                }
-            }
-
-            let (status, _) = request_spawn_batch(&parsed, request_key);
-
-            report(out_queued, status, accepted(status, parsed.len()))
-        }
-
-        /// Requests despawns for a batch of host entities; see the spawn variant for the contract.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $despawn_batch_name(
-            items: *const $ty,
-            count: usize,
-            request_key: RequestKey,
-            out_queued: *mut u64,
-        ) -> ApiStatus {
-            let items = match unsafe { slice_from_raw(items, count) } {
-                Some(items) => items,
-                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
-            };
-
-            let (status, queued) = request_despawn_batch(items, request_key);
-
-            report(out_queued, status, queued)
-        }
-        
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $decision_name(host_id: $ty, request_key: RequestKey) -> ApiStatus {
-            request_decision(host_id, request_key)
-        }
-
-        /// Requests decisions for several AIs in one call.
-        /// 
-        /// `items` must point at `count` readable values; the array is borrowed and never freed by
-        /// Cranium. Each item carries its own `request_key`, which is what the reply is matched by.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $decision_batch_name(
-            items: *const FFIDecisionRequest<$ty>,
-            count: usize,
-            out_queued: *mut u64,
-        ) -> ApiStatus {
-            let items = match unsafe { slice_from_raw(items, count) } {
-                Some(items) => items,
-                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
-            };
-
-            let targets: Vec<(RequestKey, NativeHostIdType)> = items
-                .iter()
-                .map(|item| (item.request_key, item.host_id.clone().into()))
-                .collect();
-
-            let (status, queued) = request_decision_batch(&targets);
-
-            report(out_queued, status, queued)
-        }
-
-        /// Declares this host's identifier for one of Cranium's Action keys; see
-        /// [`register_host_action_id`].
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $register_name(
-            action_key: FFIRawString,
-            host_id: $ty,
-            request_key: RequestKey,
-        ) -> ApiStatus {
-            match ingest_action_key(action_key) {
-                Some(action_key) => register_host_action_id(action_key, host_id, request_key),
-                None => ApiStatus::InvalidArgument,
-            }
-        }
-
-        /// Withdraws a pairing declared by the matching register call.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $unregister_name(
-            action_key: FFIRawString,
-            host_id: $ty,
-            request_key: RequestKey,
-        ) -> ApiStatus {
-            match ingest_action_key(action_key) {
-                Some(action_key) => unregister_host_action_id(action_key, host_id, request_key),
-                None => ApiStatus::InvalidArgument,
-            }
-        }
-
-        /// Declares several Action key pairings in one call; answered with one reply per pair.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $register_batch_name(
-            items: *const FFIActionIdPair<$ty>,
-            count: usize,
-            request_key: RequestKey,
-            out_queued: *mut u64,
-        ) -> ApiStatus {
-            let items = match unsafe { slice_from_raw(items, count) } {
-                Some(items) => items,
-                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
-            };
-
-            let mut parsed = Vec::new();
-
-            for item in items {
-                match ingest_action_key(item.action_key) {
-                    Some(action_key) => parsed.push((action_key, item.host_id.clone())),
-                    None => break,
-                }
-            }
-
-            let (status, _) = register_host_action_batch(&parsed, request_key);
-
-            report(out_queued, status, accepted(status, parsed.len()))
-        }
-
-        /// Withdraws several Action key pairings in one call; answered with one reply per pair.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $unregister_batch_name(
-            items: *const FFIActionIdPair<$ty>,
-            count: usize,
-            request_key: RequestKey,
-            out_queued: *mut u64,
-        ) -> ApiStatus {
-            let items = match unsafe { slice_from_raw(items, count) } {
-                Some(items) => items,
-                None => return report(out_queued, ApiStatus::InvalidArgument, 0),
-            };
-
-            let mut parsed = Vec::new();
-
-            for item in items {
-                match ingest_action_key(item.action_key) {
-                    Some(action_key) => parsed.push((action_key, item.host_id.clone())),
-                    None => break,
-                }
-            }
-
-            let (status, _) = unregister_host_action_batch(&parsed, request_key);
-
-            report(out_queued, status, accepted(status, parsed.len()))
-        }
+/// Requests spawns/updates for a batch of host entities.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed for the duration of
+/// the call and never freed by Cranium. `out_queued` may be null, or point at a `u64` that
+/// receives how many items were accepted (see [`request_spawn_batch`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_batch_u64(
+    items: *const FFISpawnRequest<u64>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
     };
+
+    // A batch stops at the first item that cannot be read, which is what makes the reported
+    // count double as the position of the offending item.
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_components(item.components) {
+            Some(components) => parsed.push((item.host_id.clone(), components)),
+            None => break,
+        }
+    }
+
+    let (status, _) = request_spawn_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Requests despawns for a batch of host entities; see the spawn variant for the contract.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_batch_u64(
+    items: *const u64,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let (status, queued) = request_despawn_batch(items, request_key);
+
+    report(out_queued, status, queued)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_u64(host_id: u64, request_key: RequestKey) -> ApiStatus {
+    request_decision(host_id, request_key)
+}
+
+/// Requests decisions for several AIs in one call.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed and never freed by
+/// Cranium. Each item carries its own `request_key`, which is what the reply is matched by.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_batch_u64(
+    items: *const FFIDecisionRequest<u64>,
+    count: usize,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let targets: Vec<(RequestKey, NativeHostIdType)> = items
+        .iter()
+        .map(|item| (item.request_key, item.host_id.clone().into()))
+        .collect();
+
+    let (status, queued) = request_decision_batch(&targets);
+
+    report(out_queued, status, queued)
+}
+
+/// Declares this host's identifier for one of Cranium's Action keys; see
+/// [`register_host_action_id`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_u64(
+    action_key: FFIRawString,
+    host_id: u64,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => register_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Withdraws a pairing declared by the matching register call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_u64(
+    action_key: FFIRawString,
+    host_id: u64,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => unregister_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Declares several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_batch_u64(
+    items: *const FFIActionIdPair<u64>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = register_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Withdraws several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_batch_u64(
+    items: *const FFIActionIdPair<u64>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = unregister_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Requests a spawn (or an update) of one host entity.
+/// 
+/// `components` is a nul-terminated JSON-ish Components spec; Cranium copies it during the
+/// call, so the host may free it as soon as this returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_u32(
+    host_id: u32, 
+    components: FFIRawString, 
+    request_key: RequestKey
+) -> ApiStatus {
+    match ingest_components(components) {
+        Some(components) => request_spawn(host_id, components, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_u32(host_id: u32, request_key: RequestKey) -> ApiStatus {
+    request_despawn(host_id, request_key)
+}
+
+/// Requests spawns/updates for a batch of host entities.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed for the duration of
+/// the call and never freed by Cranium. `out_queued` may be null, or point at a `u64` that
+/// receives how many items were accepted (see [`request_spawn_batch`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_batch_u32(
+    items: *const FFISpawnRequest<u32>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    // A batch stops at the first item that cannot be read, which is what makes the reported
+    // count double as the position of the offending item.
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_components(item.components) {
+            Some(components) => parsed.push((item.host_id.clone(), components)),
+            None => break,
+        }
+    }
+
+    let (status, _) = request_spawn_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Requests despawns for a batch of host entities; see the spawn variant for the contract.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_batch_u32(
+    items: *const u32,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let (status, queued) = request_despawn_batch(items, request_key);
+
+    report(out_queued, status, queued)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_u32(host_id: u32, request_key: RequestKey) -> ApiStatus {
+    request_decision(host_id, request_key)
+}
+
+/// Requests decisions for several AIs in one call.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed and never freed by
+/// Cranium. Each item carries its own `request_key`, which is what the reply is matched by.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_batch_u32(
+    items: *const FFIDecisionRequest<u32>,
+    count: usize,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let targets: Vec<(RequestKey, NativeHostIdType)> = items
+        .iter()
+        .map(|item| (item.request_key, item.host_id.clone().into()))
+        .collect();
+
+    let (status, queued) = request_decision_batch(&targets);
+
+    report(out_queued, status, queued)
+}
+
+/// Declares this host's identifier for one of Cranium's Action keys; see
+/// [`register_host_action_id`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_u32(
+    action_key: FFIRawString,
+    host_id: u32,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => register_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Withdraws a pairing declared by the matching register call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_u32(
+    action_key: FFIRawString,
+    host_id: u32,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => unregister_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Declares several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_batch_u32(
+    items: *const FFIActionIdPair<u32>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = register_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Withdraws several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_batch_u32(
+    items: *const FFIActionIdPair<u32>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = unregister_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Requests a spawn (or an update) of one host entity.
+/// 
+/// `components` is a nul-terminated JSON-ish Components spec; Cranium copies it during the
+/// call, so the host may free it as soon as this returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_i64(
+    host_id: i64, 
+    components: FFIRawString, 
+    request_key: RequestKey
+) -> ApiStatus {
+    match ingest_components(components) {
+        Some(components) => request_spawn(host_id, components, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_i64(host_id: i64, request_key: RequestKey) -> ApiStatus {
+    request_despawn(host_id, request_key)
+}
+
+/// Requests spawns/updates for a batch of host entities.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed for the duration of
+/// the call and never freed by Cranium. `out_queued` may be null, or point at a `u64` that
+/// receives how many items were accepted (see [`request_spawn_batch`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_batch_i64(
+    items: *const FFISpawnRequest<i64>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    // A batch stops at the first item that cannot be read, which is what makes the reported
+    // count double as the position of the offending item.
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_components(item.components) {
+            Some(components) => parsed.push((item.host_id.clone(), components)),
+            None => break,
+        }
+    }
+
+    let (status, _) = request_spawn_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Requests despawns for a batch of host entities; see the spawn variant for the contract.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_batch_i64(
+    items: *const i64,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let (status, queued) = request_despawn_batch(items, request_key);
+
+    report(out_queued, status, queued)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_i64(host_id: i64, request_key: RequestKey) -> ApiStatus {
+    request_decision(host_id, request_key)
+}
+
+/// Requests decisions for several AIs in one call.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed and never freed by
+/// Cranium. Each item carries its own `request_key`, which is what the reply is matched by.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_batch_i64(
+    items: *const FFIDecisionRequest<i64>,
+    count: usize,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let targets: Vec<(RequestKey, NativeHostIdType)> = items
+        .iter()
+        .map(|item| (item.request_key, item.host_id.clone().into()))
+        .collect();
+
+    let (status, queued) = request_decision_batch(&targets);
+
+    report(out_queued, status, queued)
+}
+
+/// Declares this host's identifier for one of Cranium's Action keys; see
+/// [`register_host_action_id`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_i64(
+    action_key: FFIRawString,
+    host_id: i64,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => register_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Withdraws a pairing declared by the matching register call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_i64(
+    action_key: FFIRawString,
+    host_id: i64,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => unregister_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Declares several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_batch_i64(
+    items: *const FFIActionIdPair<i64>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = register_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Withdraws several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_batch_i64(
+    items: *const FFIActionIdPair<i64>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = unregister_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Requests a spawn (or an update) of one host entity.
+/// 
+/// `components` is a nul-terminated JSON-ish Components spec; Cranium copies it during the
+/// call, so the host may free it as soon as this returns.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_i32(
+    host_id: i32, 
+    components: FFIRawString, 
+    request_key: RequestKey
+) -> ApiStatus {
+    match ingest_components(components) {
+        Some(components) => request_spawn(host_id, components, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_i32(host_id: i32, request_key: RequestKey) -> ApiStatus {
+    request_despawn(host_id, request_key)
+}
+
+/// Requests spawns/updates for a batch of host entities.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed for the duration of
+/// the call and never freed by Cranium. `out_queued` may be null, or point at a `u64` that
+/// receives how many items were accepted (see [`request_spawn_batch`]).
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_spawn_batch_i32(
+    items: *const FFISpawnRequest<i32>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    // A batch stops at the first item that cannot be read, which is what makes the reported
+    // count double as the position of the offending item.
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_components(item.components) {
+            Some(components) => parsed.push((item.host_id.clone(), components)),
+            None => break,
+        }
+    }
+
+    let (status, _) = request_spawn_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Requests despawns for a batch of host entities; see the spawn variant for the contract.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_despawn_batch_i32(
+    items: *const i32,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let (status, queued) = request_despawn_batch(items, request_key);
+
+    report(out_queued, status, queued)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_i32(host_id: i32, request_key: RequestKey) -> ApiStatus {
+    request_decision(host_id, request_key)
+}
+
+/// Requests decisions for several AIs in one call.
+/// 
+/// `items` must point at `count` readable values; the array is borrowed and never freed by
+/// Cranium. Each item carries its own `request_key`, which is what the reply is matched by.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_request_decision_batch_i32(
+    items: *const FFIDecisionRequest<i32>,
+    count: usize,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let targets: Vec<(RequestKey, NativeHostIdType)> = items
+        .iter()
+        .map(|item| (item.request_key, item.host_id.clone().into()))
+        .collect();
+
+    let (status, queued) = request_decision_batch(&targets);
+
+    report(out_queued, status, queued)
+}
+
+/// Declares this host's identifier for one of Cranium's Action keys; see
+/// [`register_host_action_id`].
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_i32(
+    action_key: FFIRawString,
+    host_id: i32,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => register_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Withdraws a pairing declared by the matching register call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_i32(
+    action_key: FFIRawString,
+    host_id: i32,
+    request_key: RequestKey,
+) -> ApiStatus {
+    match ingest_action_key(action_key) {
+        Some(action_key) => unregister_host_action_id(action_key, host_id, request_key),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Declares several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_register_host_action_batch_i32(
+    items: *const FFIActionIdPair<i32>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = register_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
+}
+
+/// Withdraws several Action key pairings in one call; answered with one reply per pair.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_unregister_host_action_batch_i32(
+    items: *const FFIActionIdPair<i32>,
+    count: usize,
+    request_key: RequestKey,
+    out_queued: *mut u64,
+) -> ApiStatus {
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return report(out_queued, ApiStatus::InvalidArgument, 0),
+    };
+
+    let mut parsed = Vec::new();
+
+    for item in items {
+        match ingest_action_key(item.action_key) {
+            Some(action_key) => parsed.push((action_key, item.host_id.clone())),
+            None => break,
+        }
+    }
+
+    let (status, _) = unregister_host_action_batch(&parsed, request_key);
+
+    report(out_queued, status, accepted(status, parsed.len()))
 }
 
 // Memory writes: one entry point per (host id type, value type) pair, because C has no generics.
 //
-// The macros below keep the two dimensions from being written out by hand: the innermost one
-// defines a single function for one value type, the middle ones cover the values that need their
-// own parameter handling (a string and a string list), and the outermost one is instantiated once
-// per host id type - so adding a host id type adds every value type with it.
+// Nine value types across four host id types, written out rather than generated: the C header comes
+// from cbindgen, which parses source and cannot see what a macro would expand to, so an entry point
+// this file does not spell out is missing from the header a host compiles against.
 
 /// Records a belief on one AI, on the authority of the host.
 ///
@@ -819,312 +1350,910 @@ fn ingest_memory_key(raw: FFIRawString) -> Option<String> {
 }
 
 /// Defines one entry point for a value that crosses as a plain scalar.
-macro_rules! impl_ffi_memory_write_scalar {
-    ($name:ident, $id_ty:ty, $value_ty:ty, $variant:ident) => {
-        #[doc = concat!(
-            "Records an `", stringify!($value_ty),
-            "` belief on one AI, on the authority of the host. `key` is a nul-terminated belief ",
-            "name, `ttl` counts Cranium ticks, and an AI that has never been written to gets a ",
-            "memory on this call.",
-        )]
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(
-            host_id: $id_ty,
-            key: FFIRawString,
-            ttl: u64,
-            value: $value_ty,
-        ) -> ApiStatus {
-            match ingest_memory_key(key) {
-                Some(key) => request_memory_write(
-                    host_id.into(),
-                    key,
-                    ttl,
-                    cranium_ffi::MemoryWriteValue::$variant(value),
-                ),
-                None => ApiStatus::InvalidArgument,
-            }
-        }
-    };
+/// Records an `f64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_f64(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    value: f64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
 }
 
-/// Defines one entry point for a string value, which crosses as a nul-terminated pointer.
-macro_rules! impl_ffi_memory_write_string {
-    ($name:ident, $id_ty:ty) => {
-        /// Records a string belief on one AI, on the authority of the host.
-        ///
-        /// `key` and `value` are nul-terminated; both are copied during the call.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(
-            host_id: $id_ty,
-            key: FFIRawString,
-            ttl: u64,
-            value: FFIRawString,
-        ) -> ApiStatus {
-            let key = match ingest_memory_key(key) {
-                Some(key) => key,
-                None => return ApiStatus::InvalidArgument,
-            };
-
-            match ingest_memory_key(value) {
-                Some(value) => request_memory_write(
-                    host_id.into(),
-                    key,
-                    ttl,
-                    cranium_ffi::MemoryWriteValue::Text(value),
-                ),
-                None => ApiStatus::InvalidArgument,
-            }
-        }
-    };
+/// Records an `f32` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_f32(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    value: f32,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float32(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
 }
 
-/// Defines one entry point for a list of strings, which crosses as a borrowed array.
-macro_rules! impl_ffi_memory_write_text_list {
-    ($name:ident, $id_ty:ty) => {
-        /// Records a list-of-strings belief on one AI, on the authority of the host.
-        ///
-        /// `items` must point at `count` readable nul-terminated strings; the array is borrowed for
-        /// the duration of the call and never freed by Cranium. Every entry shares one deadline.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(
-            host_id: $id_ty,
-            key: FFIRawString,
-            ttl: u64,
-            items: *const FFIRawString,
-            count: usize,
-        ) -> ApiStatus {
-            let key = match ingest_memory_key(key) {
-                Some(key) => key,
-                None => return ApiStatus::InvalidArgument,
-            };
-
-            let items = match unsafe { slice_from_raw(items, count) } {
-                Some(items) => items,
-                None => return ApiStatus::InvalidArgument,
-            };
-
-            let mut values = Vec::with_capacity(items.len());
-
-            for item in items {
-                match ingest_memory_key(*item) {
-                    Some(value) => values.push(value),
-                    None => return ApiStatus::InvalidArgument,
-                }
-            }
-
-            request_memory_write(
-                host_id.into(),
-                key,
-                ttl,
-                cranium_ffi::MemoryWriteValue::TextList(values),
-            )
-        }
-    };
+/// Records an `i64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_i64(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    value: i64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Integer(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
 }
 
-/// Defines one entry point for a value that names an entity by its host id.
+/// Records an `u64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_u64(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    value: u64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Unsigned(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `bool` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_bool(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    value: bool,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Bool(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a string belief on one AI, on the authority of the host.
 ///
-/// Cranium resolves that id to a CraniumId before storing it: a memory holds identities, never the
-/// host's own vocabulary.
-macro_rules! impl_ffi_memory_write_host_id {
-    ($name:ident, $id_ty:ty) => {
-        /// Records a belief naming an entity, on the authority of the host.
-        ///
-        /// `value` is one of the host's own ids. It is resolved to the Cranium identity that entity
-        /// carries and stored as that; a write naming an id Cranium does not know is refused rather
-        /// than stored pointing at nothing.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(
-            host_id: $id_ty,
-            key: FFIRawString,
-            ttl: u64,
-            value: $id_ty,
-        ) -> ApiStatus {
-            match ingest_memory_key(key) {
-                Some(key) => request_memory_write(
-                    host_id.into(),
-                    key,
-                    ttl,
-                    cranium_ffi::MemoryWriteValue::HostId(value.into()),
-                ),
-                None => ApiStatus::InvalidArgument,
-            }
-        }
+/// `key` and `value` are nul-terminated; both are copied during the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_string(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    value: FFIRawString,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
     };
+
+    match ingest_memory_key(value) {
+        Some(value) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Text(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
 }
 
-/// Defines one entry point for a list of entities named by their host ids.
+/// Records a list-of-strings belief on one AI, on the authority of the host.
 ///
-/// Cranium resolves every id to a CraniumId before storing anything: a memory holds identities,
-/// never the host's own vocabulary.
-macro_rules! impl_ffi_memory_write_host_id_list {
-    ($name:ident, $id_ty:ty) => {
-        /// Records a belief naming a list of entities, on the authority of the host.
-        ///
-        /// `values` must point at `count` readable host ids; the array is borrowed for the duration
-        /// of the call and never freed by Cranium. Ids are resolved to Cranium identities before
-        /// anything is stored, and a list naming an id Cranium does not know is refused whole -
-        /// storing the subset that resolved would state a set the host never sent.
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(
-            host_id: $id_ty,
-            key: FFIRawString,
-            ttl: u64,
-            values: *const $id_ty,
-            count: usize,
-        ) -> ApiStatus {
-            let key = match ingest_memory_key(key) {
-                Some(key) => key,
-                None => return ApiStatus::InvalidArgument,
-            };
+/// `items` must point at `count` readable nul-terminated strings; the array is borrowed for
+/// the duration of the call and never freed by Cranium. Every entry shares one deadline.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_string_list(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    items: *const FFIRawString,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
 
-            let values = match unsafe { slice_from_raw(values, count) } {
-                Some(values) => values,
-                None => return ApiStatus::InvalidArgument,
-            };
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return ApiStatus::InvalidArgument,
+    };
 
-            request_memory_write(
-                host_id.into(),
-                key,
-                ttl,
-                cranium_ffi::MemoryWriteValue::HostIds(
-                    values.iter().map(|value| (*value).into()).collect(),
-                ),
-            )
+    let mut values = Vec::with_capacity(items.len());
+
+    for item in items {
+        match ingest_memory_key(*item) {
+            Some(value) => values.push(value),
+            None => return ApiStatus::InvalidArgument,
         }
-    };
+    }
+
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::TextList(values),
+    )
 }
 
-/// Instantiates every memory write entry point for one host id type.
-macro_rules! impl_ffi_memory_writes_for_id_type {
-    (
-        $f64_name:ident,
-        $f32_name:ident,
-        $i64_name:ident,
-        $u64_name:ident,
-        $bool_name:ident,
-        $string_name:ident,
-        $string_list_name:ident,
-        $host_id_name:ident,
-        $host_ids_name:ident,
-        $id_ty:ty
-    ) => {
-        impl_ffi_memory_write_scalar!($f64_name, $id_ty, f64, Float);
-        impl_ffi_memory_write_scalar!($f32_name, $id_ty, f32, Float32);
-        impl_ffi_memory_write_scalar!($i64_name, $id_ty, i64, Integer);
-        impl_ffi_memory_write_scalar!($u64_name, $id_ty, u64, Unsigned);
-        impl_ffi_memory_write_scalar!($bool_name, $id_ty, bool, Bool);
-        impl_ffi_memory_write_string!($string_name, $id_ty);
-        impl_ffi_memory_write_text_list!($string_list_name, $id_ty);
-        impl_ffi_memory_write_host_id!($host_id_name, $id_ty);
-        impl_ffi_memory_write_host_id_list!($host_ids_name, $id_ty);
-    };
+/// Records a belief naming an entity, on the authority of the host.
+///
+/// `value` is one of the host's own ids. It is resolved to the Cranium identity that entity
+/// carries and stored as that; a write naming an id Cranium does not know is refused rather
+/// than stored pointing at nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_host_id(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    value: u64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::HostId(value.into()),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
 }
 
-impl_ffi_memory_writes_for_id_type!(
-    cranium_memory_write_u64_f64,
-    cranium_memory_write_u64_f32,
-    cranium_memory_write_u64_i64,
-    cranium_memory_write_u64_u64,
-    cranium_memory_write_u64_bool,
-    cranium_memory_write_u64_string,
-    cranium_memory_write_u64_string_list,
-    cranium_memory_write_u64_host_id,
-    cranium_memory_write_u64_host_id_list,
-    u64
-);
+/// Records a belief naming a list of entities, on the authority of the host.
+///
+/// `values` must point at `count` readable host ids; the array is borrowed for the duration
+/// of the call and never freed by Cranium. Ids are resolved to Cranium identities before
+/// anything is stored, and a list naming an id Cranium does not know is refused whole -
+/// storing the subset that resolved would state a set the host never sent.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u64_host_id_list(
+    host_id: u64,
+    key: FFIRawString,
+    ttl: u64,
+    values: *const u64,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
 
-impl_ffi_memory_writes_for_id_type!(
-    cranium_memory_write_u32_f64,
-    cranium_memory_write_u32_f32,
-    cranium_memory_write_u32_i64,
-    cranium_memory_write_u32_u64,
-    cranium_memory_write_u32_bool,
-    cranium_memory_write_u32_string,
-    cranium_memory_write_u32_string_list,
-    cranium_memory_write_u32_host_id,
-    cranium_memory_write_u32_host_id_list,
-    u32
-);
+    let values = match unsafe { slice_from_raw(values, count) } {
+        Some(values) => values,
+        None => return ApiStatus::InvalidArgument,
+    };
 
-impl_ffi_memory_writes_for_id_type!(
-    cranium_memory_write_i64_f64,
-    cranium_memory_write_i64_f32,
-    cranium_memory_write_i64_i64,
-    cranium_memory_write_i64_u64,
-    cranium_memory_write_i64_bool,
-    cranium_memory_write_i64_string,
-    cranium_memory_write_i64_string_list,
-    cranium_memory_write_i64_host_id,
-    cranium_memory_write_i64_host_id_list,
-    i64
-);
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::HostIds(
+            values.iter().map(|value| (*value).into()).collect(),
+        ),
+    )
+}
 
-impl_ffi_memory_writes_for_id_type!(
-    cranium_memory_write_i32_f64,
-    cranium_memory_write_i32_f32,
-    cranium_memory_write_i32_i64,
-    cranium_memory_write_i32_u64,
-    cranium_memory_write_i32_bool,
-    cranium_memory_write_i32_string,
-    cranium_memory_write_i32_string_list,
-    cranium_memory_write_i32_host_id,
-    cranium_memory_write_i32_host_id_list,
-    i32
-);
+/// Records an `f64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_f64(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    value: f64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
 
-impl_ffi_methods_for_type!(
-    cranium_request_spawn_u64, 
-    cranium_request_despawn_u64, 
-    cranium_request_spawn_batch_u64, 
-    cranium_request_despawn_batch_u64, 
-    cranium_request_decision_u64, 
-    cranium_request_decision_batch_u64, 
-    cranium_register_host_action_u64,
-    cranium_unregister_host_action_u64,
-    cranium_register_host_action_batch_u64,
-    cranium_unregister_host_action_batch_u64,
-    u64
-);
+/// Records an `f32` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_f32(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    value: f32,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float32(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
 
-impl_ffi_methods_for_type!(
-    cranium_request_spawn_u32, 
-    cranium_request_despawn_u32, 
-    cranium_request_spawn_batch_u32, 
-    cranium_request_despawn_batch_u32, 
-    cranium_request_decision_u32, 
-    cranium_request_decision_batch_u32, 
-    cranium_register_host_action_u32,
-    cranium_unregister_host_action_u32,
-    cranium_register_host_action_batch_u32,
-    cranium_unregister_host_action_batch_u32,
-    u32
-);
+/// Records an `i64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_i64(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    value: i64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Integer(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
 
-impl_ffi_methods_for_type!(
-    cranium_request_spawn_i64, 
-    cranium_request_despawn_i64, 
-    cranium_request_spawn_batch_i64, 
-    cranium_request_despawn_batch_i64, 
-    cranium_request_decision_i64, 
-    cranium_request_decision_batch_i64, 
-    cranium_register_host_action_i64,
-    cranium_unregister_host_action_i64,
-    cranium_register_host_action_batch_i64,
-    cranium_unregister_host_action_batch_i64,
-    i64
-);
+/// Records an `u64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_u64(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    value: u64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Unsigned(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
 
-impl_ffi_methods_for_type!(
-    cranium_request_spawn_i32, 
-    cranium_request_despawn_i32, 
-    cranium_request_spawn_batch_i32, 
-    cranium_request_despawn_batch_i32, 
-    cranium_request_decision_i32, 
-    cranium_request_decision_batch_i32, 
-    cranium_register_host_action_i32,
-    cranium_unregister_host_action_i32,
-    cranium_register_host_action_batch_i32,
-    cranium_unregister_host_action_batch_i32,
-    i32
-);
+/// Records an `bool` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_bool(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    value: bool,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Bool(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a string belief on one AI, on the authority of the host.
+///
+/// `key` and `value` are nul-terminated; both are copied during the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_string(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    value: FFIRawString,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    match ingest_memory_key(value) {
+        Some(value) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Text(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a list-of-strings belief on one AI, on the authority of the host.
+///
+/// `items` must point at `count` readable nul-terminated strings; the array is borrowed for
+/// the duration of the call and never freed by Cranium. Every entry shares one deadline.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_string_list(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    items: *const FFIRawString,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let mut values = Vec::with_capacity(items.len());
+
+    for item in items {
+        match ingest_memory_key(*item) {
+            Some(value) => values.push(value),
+            None => return ApiStatus::InvalidArgument,
+        }
+    }
+
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::TextList(values),
+    )
+}
+
+/// Records a belief naming an entity, on the authority of the host.
+///
+/// `value` is one of the host's own ids. It is resolved to the Cranium identity that entity
+/// carries and stored as that; a write naming an id Cranium does not know is refused rather
+/// than stored pointing at nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_host_id(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    value: u32,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::HostId(value.into()),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a belief naming a list of entities, on the authority of the host.
+///
+/// `values` must point at `count` readable host ids; the array is borrowed for the duration
+/// of the call and never freed by Cranium. Ids are resolved to Cranium identities before
+/// anything is stored, and a list naming an id Cranium does not know is refused whole -
+/// storing the subset that resolved would state a set the host never sent.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_u32_host_id_list(
+    host_id: u32,
+    key: FFIRawString,
+    ttl: u64,
+    values: *const u32,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let values = match unsafe { slice_from_raw(values, count) } {
+        Some(values) => values,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::HostIds(
+            values.iter().map(|value| (*value).into()).collect(),
+        ),
+    )
+}
+
+/// Records an `f64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_f64(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    value: f64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `f32` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_f32(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    value: f32,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float32(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `i64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_i64(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    value: i64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Integer(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `u64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_u64(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    value: u64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Unsigned(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `bool` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_bool(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    value: bool,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Bool(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a string belief on one AI, on the authority of the host.
+///
+/// `key` and `value` are nul-terminated; both are copied during the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_string(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    value: FFIRawString,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    match ingest_memory_key(value) {
+        Some(value) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Text(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a list-of-strings belief on one AI, on the authority of the host.
+///
+/// `items` must point at `count` readable nul-terminated strings; the array is borrowed for
+/// the duration of the call and never freed by Cranium. Every entry shares one deadline.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_string_list(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    items: *const FFIRawString,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let mut values = Vec::with_capacity(items.len());
+
+    for item in items {
+        match ingest_memory_key(*item) {
+            Some(value) => values.push(value),
+            None => return ApiStatus::InvalidArgument,
+        }
+    }
+
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::TextList(values),
+    )
+}
+
+/// Records a belief naming an entity, on the authority of the host.
+///
+/// `value` is one of the host's own ids. It is resolved to the Cranium identity that entity
+/// carries and stored as that; a write naming an id Cranium does not know is refused rather
+/// than stored pointing at nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_host_id(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    value: i64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::HostId(value.into()),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a belief naming a list of entities, on the authority of the host.
+///
+/// `values` must point at `count` readable host ids; the array is borrowed for the duration
+/// of the call and never freed by Cranium. Ids are resolved to Cranium identities before
+/// anything is stored, and a list naming an id Cranium does not know is refused whole -
+/// storing the subset that resolved would state a set the host never sent.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i64_host_id_list(
+    host_id: i64,
+    key: FFIRawString,
+    ttl: u64,
+    values: *const i64,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let values = match unsafe { slice_from_raw(values, count) } {
+        Some(values) => values,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::HostIds(
+            values.iter().map(|value| (*value).into()).collect(),
+        ),
+    )
+}
+
+/// Records an `f64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_f64(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    value: f64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `f32` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_f32(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    value: f32,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Float32(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `i64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_i64(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    value: i64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Integer(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `u64` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_u64(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    value: u64,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Unsigned(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records an `bool` belief on one AI, on the authority of the host. `key` is a
+/// nul-terminated belief name, `ttl` counts Cranium ticks, and an AI that has never been
+/// written to gets a memory on this call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_bool(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    value: bool,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Bool(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a string belief on one AI, on the authority of the host.
+///
+/// `key` and `value` are nul-terminated; both are copied during the call.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_string(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    value: FFIRawString,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    match ingest_memory_key(value) {
+        Some(value) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::Text(value),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a list-of-strings belief on one AI, on the authority of the host.
+///
+/// `items` must point at `count` readable nul-terminated strings; the array is borrowed for
+/// the duration of the call and never freed by Cranium. Every entry shares one deadline.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_string_list(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    items: *const FFIRawString,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let items = match unsafe { slice_from_raw(items, count) } {
+        Some(items) => items,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let mut values = Vec::with_capacity(items.len());
+
+    for item in items {
+        match ingest_memory_key(*item) {
+            Some(value) => values.push(value),
+            None => return ApiStatus::InvalidArgument,
+        }
+    }
+
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::TextList(values),
+    )
+}
+
+/// Records a belief naming an entity, on the authority of the host.
+///
+/// `value` is one of the host's own ids. It is resolved to the Cranium identity that entity
+/// carries and stored as that; a write naming an id Cranium does not know is refused rather
+/// than stored pointing at nothing.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_host_id(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    value: i32,
+) -> ApiStatus {
+    match ingest_memory_key(key) {
+        Some(key) => request_memory_write(
+            host_id.into(),
+            key,
+            ttl,
+            cranium_ffi::MemoryWriteValue::HostId(value.into()),
+        ),
+        None => ApiStatus::InvalidArgument,
+    }
+}
+
+/// Records a belief naming a list of entities, on the authority of the host.
+///
+/// `values` must point at `count` readable host ids; the array is borrowed for the duration
+/// of the call and never freed by Cranium. Ids are resolved to Cranium identities before
+/// anything is stored, and a list naming an id Cranium does not know is refused whole -
+/// storing the subset that resolved would state a set the host never sent.
+#[unsafe(no_mangle)]
+pub extern "C" fn cranium_memory_write_i32_host_id_list(
+    host_id: i32,
+    key: FFIRawString,
+    ttl: u64,
+    values: *const i32,
+    count: usize,
+) -> ApiStatus {
+    let key = match ingest_memory_key(key) {
+        Some(key) => key,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    let values = match unsafe { slice_from_raw(values, count) } {
+        Some(values) => values,
+        None => return ApiStatus::InvalidArgument,
+    };
+
+    request_memory_write(
+        host_id.into(),
+        key,
+        ttl,
+        cranium_ffi::MemoryWriteValue::HostIds(
+            values.iter().map(|value| (*value).into()).collect(),
+        ),
+    )
+}
