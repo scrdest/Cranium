@@ -19,15 +19,47 @@ ActionSet(
                 ),
             ],
         ),
+        // Movement, the way it is meant to be fought: the fetcher offers every cover cell this
+        // agent has seen, and the considerations pick the one that is close, near the enemy, and
+        // hidden from it. There is no "go to the enemy" action; advancing is a cover cell on the
+        // enemy's side of the room.
         ActionTemplate(
             action_key: "arena::TakeCover",
             name: "TakeCover",
-            context_fetcher: "arena::NearestEnemy",
-            priority: 1.5,
+            context_fetcher: "arena::CoverCandidates",
+            priority: 1.6,
             considerations: [
                 ConsiderationData(
                     consideration: "arena::Exposure",
                     min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::CoverExposure",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::CoverDistance",
+                    min: 0.0,
+                    max: 14.0,
+                    curve: "AntiLinear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::Approach",
+                    min: 0.0,
+                    max: 26.0,
+                    curve: "AntiLinear",
+                ),
+                // Cooperation: of two equally good cells, take the one that forms a pair - beside a
+                // teammate, in sight of them, and with both firing lanes open. A lane that runs
+                // through the leader is a hard zero here; full marks for an agent with nobody to
+                // pair with.
+                ConsiderationData(
+                    consideration: "arena::CoversTeammate",
+                    min: 0.35,
                     max: 1.0,
                     curve: "Linear",
                 ),
@@ -60,14 +92,74 @@ ActionSet(
                 ),
             ],
         ),        ActionTemplate(
+            action_key: "arena::RequestReinforce",
+            name: "RequestReinforce",
+            context_fetcher: "arena::IdleSelf",
+            priority: 1.5,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::CallForHelp",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),        ActionTemplate(
+            action_key: "arena::Reinforce",
+            name: "Reinforce",
+            context_fetcher: "arena::SquadContext",
+            priority: 1.8,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::AnswerCall",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),        
+        // Turning is an Action like any other: it costs a decision, it has to win against
+        // walking, and it is scored by how wrong the agent's heading is. That is what lets a
+        // squad turn to face a shot from behind without giving up its plan.
+        ActionTemplate(
+            action_key: "arena::Turn",
+            name: "Turn",
+            context_fetcher: "arena::RememberedEnemies",
+            priority: 1.3,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::OffAxis",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+        // The sibling of TakeCover: a healthy, brave agent walks at the last known position of
+        // an enemy instead of hiding from it. 
+        ActionTemplate(
             action_key: "arena::Advance",
             name: "Advance",
-            context_fetcher: "arena::NearestEnemy",
+            context_fetcher: "arena::RememberedEnemies",
             priority: 1.0,
             considerations: [
                 ConsiderationData(
+                    consideration: "arena::Commitment",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
                     consideration: "arena::DistanceToTarget",
                     min: 0.0,
+                    max: 26.0,
+                    curve: "AntiLinear",
+                ),
+                // Only one of the pair pushes: the agent nearest the enemy leads, and the one
+                // behind is pulled out of Advance and into the echelon position TakeCover chose.
+                ConsiderationData(
+                    consideration: "arena::PointMan",
+                    min: 0.2,
                     max: 1.0,
                     curve: "Linear",
                 ),

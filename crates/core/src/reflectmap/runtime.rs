@@ -207,7 +207,7 @@ impl ReflectMap {
         match existing {
             Some(preex) => {
                 #[cfg(feature = "logging")]
-                bevy::log::warn!("reflectmap: Overwrote preexisting value for key {:?}!", &key_tup);
+                bevy::log::trace!("reflectmap: overwrote value for key {:?}", &key_tup);
                 let cast_old = preex.downcast_ref().cloned();
                 cast_old
             }
@@ -237,7 +237,7 @@ impl ReflectMap {
         match existing {
             Some(preex) => {
                 #[cfg(feature = "logging")]
-                bevy::log::warn!("reflectmap: Overwrote preexisting value for key {:?}!", &key_tup);
+                bevy::log::trace!("reflectmap: overwrote value for key {:?}", &key_tup);
                 Some(preex)
             }
             None => None

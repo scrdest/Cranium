@@ -70,6 +70,54 @@ impl Arena {
         !self.is_wall(x, y)
     }
 
+    /// Which sides of a cell are backed by a wall, as one bit per `Dir`.
+    /// 
+    /// A bit per side rather than a single boolean, because walls are edges in practice: a cell
+    /// against a north wall is sheltered from the north and open to the south, and "is this a
+    /// cover cell" answers the wrong question for an agent deciding where to stand.
+    /// 
+    /// The demo has no free-standing objects to hang this off, so the mask is derived from the
+    /// walls around the cell. A game with crates and barricades would read the same shape from a
+    /// marker component on those entities instead; nothing downstream of this function knows
+    /// which of the two it is looking at.
+    pub fn cover_mask(&self, cell: (i32, i32)) -> u8 {
+        let mut mask = 0;
+
+        for dir in Dir::ALL {
+            let (dx, dy) = dir.step();
+
+            if self.is_wall(cell.0 + dx, cell.1 + dy) {
+                mask |= dir.bit();
+            }
+        }
+
+        mask
+    }
+
+    /// Every free cell that has at least one sheltered side.
+    /// 
+    /// Computed rather than stored: the arena is built once per round and this is asked a few
+    /// times a second, so caching it would buy microseconds and cost a field that can go stale.
+    pub fn cover_cells(&self) -> Vec<((i32, i32), u8)> {
+        let mut cells = Vec::new();
+
+        for y in 0..self.height {
+            for x in 0..self.width {
+                if !self.is_free(x, y) {
+                    continue;
+                }
+
+                let mask = self.cover_mask((x, y));
+
+                if mask != 0 {
+                    cells.push(((x, y), mask));
+                }
+            }
+        }
+
+        cells
+    }
+
     /// Chebyshev distance: one step moves any of eight ways, which is what a grid this size wants.
     /// 
     /// It is also the distance every range and every timeout in the demo is measured in, so a
@@ -78,30 +126,22 @@ impl Arena {
         (a.0 - b.0).abs().max((a.1 - b.1).abs())
     }
 
-    /// The eight neighbours of a cell that an agent may step into.
+    /// The four neighbours of a cell that an agent may step into.
     /// 
-    /// Diagonals are only offered when both of the cells they would squeeze past are free. Without
-    /// that rule an agent walks through the corner where two walls meet, which looks like a bug and
-    /// reads as one in the AI too: cover that can be cut through is not cover.
+    /// Cardinals only. An agent that can face four ways has to walk four ways: a diagonal step is
+    /// a step in no direction at all, and the facing it would leave behind is a guess. Crossing a
+    /// room costs a little more than it used to; every step now has exactly one meaning, which is
+    /// what lets a step turn the agent - and the view cone with it.
     pub fn neighbours(&self, cell: (i32, i32)) -> Vec<(i32, i32)> {
         let (x, y) = cell;
-        let mut open = Vec::with_capacity(8);
+        let mut open = Vec::with_capacity(4);
 
         for (dx, dy) in STEPS {
-            let (nx, ny) = (x + dx, y + dy);
+            let next = (x + dx, y + dy);
 
-            if !self.is_free(nx, ny) {
-                continue;
+            if self.is_free(next.0, next.1) {
+                open.push(next);
             }
-
-            if dx != 0 && dy != 0 {
-                // A diagonal is legal only when it is a step around an open corner.
-                if !self.is_free(x + dx, y) || !self.is_free(x, y + dy) {
-                    continue;
-                }
-            }
-
-            open.push((nx, ny));
         }
 
         open
@@ -182,39 +222,132 @@ impl Arena {
         route
     }
 
-    /// Whether a straight line between two cells is unobstructed.
+    /// Whether the straight line between two cells crosses no wall.
     /// 
-    /// Sampled rather than walked per cell: sixteen samples per cell of distance is cheap, and on a
-    /// grid this coarse the difference from an exact supercover traversal is not something a player
-    /// could see. What it does guarantee is that a shot never passes through a wall corner, because
-    /// a corner that the samples straddle still contains a wall cell that one of them lands in.
+    /// This is the narrow phase of every visibility question in the demo, so it is a real spatial
+    /// traversal rather than a sampling of the segment: Amanatides and Woo, one grid line at a
+    /// time, stopping at the first solid cell. Sampling looks adequate until the samples straddle
+    /// a one-cell wall, and then a shot goes through cover - which is exactly the thing cover
+    /// exists to prevent.
+    /// 
+    /// A line that passes exactly through a grid corner tests the two cells either side of it as
+    /// well as the one beyond, so a corner between two walls is solid rather than a pinhole.
     pub fn has_line_of_sight(&self, from: (i32, i32), to: (i32, i32)) -> bool {
-        const SAMPLES_PER_CELL: i32 = 16;
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
 
-        let distance = Self::distance(from, to).max(1);
-        let steps = distance * SAMPLES_PER_CELL;
+        if dx == 0 && dy == 0 {
+            return true;
+        }
 
-        for step in 1..steps {
-            let t = step as f32 / steps as f32;
+        let step_x = dx.signum();
+        let step_y = dy.signum();
 
-            let x = from.0 as f32 + (to.0 - from.0) as f32 * t;
-            let y = from.1 as f32 + (to.1 - from.1) as f32 * t;
+        let span_x = dx.abs() as f32;
+        let span_y = dy.abs() as f32;
 
-            if self.is_wall(x.round() as i32, y.round() as i32) {
+        // `t` runs from 0 at `from` to 1 at `to`. The eye stands in the middle of its cell, so the
+        // first grid line is half a cell away; after that a line comes every `1 / span` of `t`.
+        let mut next_x = match span_x > 0. { true => 0.5 / span_x, false => f32::INFINITY };
+        let mut next_y = match span_y > 0. { true => 0.5 / span_y, false => f32::INFINITY };
+
+        let delta_x = match span_x > 0. { true => 1. / span_x, false => f32::INFINITY };
+        let delta_y = match span_y > 0. { true => 1. / span_y, false => f32::INFINITY };
+
+        let (mut x, mut y) = from;
+
+        loop {
+            let crossing = next_x.min(next_y);
+
+            if crossing >= 1. {
+                // The segment ends inside `to`, and nothing before that was solid.
+                return true;
+            }
+
+            if (next_x - next_y).abs() < 1e-6 {
+                // Exactly through a corner: the cells either side are grazed as well as the one
+                // beyond, so any of the three being solid breaks the line.
+                if self.is_wall(x + step_x, y) || self.is_wall(x, y + step_y) {
+                    return false;
+                }
+
+                x += step_x;
+                y += step_y;
+                next_x += delta_x;
+                next_y += delta_y;
+            } else if next_x < next_y {
+                x += step_x;
+                next_x += delta_x;
+            } else {
+                y += step_y;
+                next_y += delta_y;
+            }
+
+            if self.is_wall(x, y) {
                 return false;
             }
         }
-
-        true
     }
 }
 
-/// The eight ways a cell can be stepped to, in a fixed order so a path is reproducible.
-const STEPS: [(i32, i32); 8] = [
-    (-1, -1), (0, -1), (1, -1),
-    (-1, 0), (1, 0),
-    (-1, 1), (0, 1), (1, 1),
-];
+/// The four ways an agent can face, and the four ways it can step.
+/// 
+/// Kept in the grid rather than the agent because it is a property of the map: a facing is a grid
+/// vector, and everything that asks "what is in front of this cell" is geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Dir {
+    North = 0,
+    East = 1,
+    South = 2,
+    West = 3,
+}
+
+impl Dir {
+    /// All four directions, in a fixed order.
+    pub const ALL: [Dir; 4] = [Dir::North, Dir::East, Dir::South, Dir::West];
+
+    /// This direction as a bit, for packing a set of sides into a byte.
+    pub const fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+
+    /// The cell offset of one step in this direction.
+    pub fn step(self) -> (i32, i32) {
+        match self {
+            Dir::North => (0, -1),
+            Dir::East => (1, 0),
+            Dir::South => (0, 1),
+            Dir::West => (-1, 0),
+        }
+    }
+
+    /// The direction a step went in, or `None` when the step is not a cardinal one.
+    pub fn from_step(step: (i32, i32)) -> Option<Self> {
+        match step {
+            (0, -1) => Some(Dir::North),
+            (1, 0) => Some(Dir::East),
+            (0, 1) => Some(Dir::South),
+            (-1, 0) => Some(Dir::West),
+            _ => None,
+        }
+    }
+
+    /// The cardinal direction that best points from `from` towards `to`.
+    /// 
+    /// Snapped to the longer axis, with ties going to the vertical - which only matters when an
+    /// agent is spawned diagonally away from what it is looking at, and any answer is a fair one.
+    pub fn toward(from: (i32, i32), to: (i32, i32)) -> Self {
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+
+        match dx.abs() > dy.abs() {
+            true => match dx > 0 { true => Dir::East, false => Dir::West },
+            false => match dy > 0 { true => Dir::South, false => Dir::North },
+        }
+    }
+}
+
+/// The four ways a cell can be stepped to, in a fixed order so a path is reproducible.
+const STEPS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
 
 /// A small xorshift generator.
 /// 
@@ -275,4 +408,92 @@ pub fn generate(width: i32, height: i32, blocks: usize, rng: &mut Rng) -> Arena 
     }
 
     arena
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    /// A cell reports one bit per walled side, not a single "is cover" boolean.
+    #[test]
+    fn the_cover_mask_is_per_side() {
+        let mut arena = Arena::new(9, 9);
+
+        // A lone block to the north-east of (4, 4).
+        arena.set_wall(5, 4);
+        arena.set_wall(4, 3);
+
+        let mask = arena.cover_mask((4, 4));
+
+        assert_eq!(mask & Dir::East.bit(), Dir::East.bit(), "wall to the east");
+        assert_eq!(mask & Dir::North.bit(), Dir::North.bit(), "wall to the north");
+        assert_eq!(mask & Dir::South.bit(), 0, "open to the south");
+        assert_eq!(mask & Dir::West.bit(), 0, "open to the west");
+    }
+
+    #[test]
+    fn the_border_counts_as_cover() {
+        let arena = Arena::new(9, 9);
+
+        let mask = arena.cover_mask((0, 0));
+
+        assert_eq!(mask & Dir::North.bit(), Dir::North.bit());
+        assert_eq!(mask & Dir::West.bit(), Dir::West.bit());
+    }
+
+    #[test]
+    fn one_wall_cell_stops_a_long_line() {
+        let mut arena = Arena::new(21, 21);
+        arena.set_wall(10, 10);
+
+        assert!(!arena.has_line_of_sight((2, 10), (18, 10)));
+        assert!(arena.has_line_of_sight((2, 11), (18, 11)));
+    }
+
+    #[test]
+    fn a_line_that_misses_one_cell_gets_through() {
+        let mut arena = Arena::new(21, 21);
+        arena.set_wall(10, 10);
+
+        assert!(arena.has_line_of_sight((2, 2), (18, 9)));
+    }
+
+    #[test]
+    fn a_diagonal_through_the_corner_between_two_walls_is_blocked() {
+        let mut arena = Arena::new(21, 21);
+
+        // Two walls touching only at a corner: the seam between them is not a hole.
+        arena.set_wall(10, 9);
+        arena.set_wall(9, 10);
+
+        assert!(!arena.has_line_of_sight((8, 8), (11, 11)));
+    }
+
+    #[test]
+    fn neighbours_are_the_four_cardinals() {
+        let arena = Arena::new(5, 5);
+
+        let mut open = arena.neighbours((2, 2));
+        open.sort();
+
+        assert_eq!(open, vec![(1, 2), (2, 1), (2, 3), (3, 2)]);
+    }
+
+    #[test]
+    fn a_path_never_steps_diagonally() {
+        let arena = Arena::new(9, 9);
+
+        let path = arena.path((1, 1), (7, 6), &[]).unwrap_or_default();
+        let mut previous = (1, 1);
+
+        for step in path {
+            let delta = (step.0 - previous.0, step.1 - previous.1);
+
+            assert!(Dir::from_step(delta).is_some(), "diagonal step {previous:?} to {step:?}");
+
+            previous = step;
+        }
+
+        assert_eq!(previous, (7, 6));
+    }
 }

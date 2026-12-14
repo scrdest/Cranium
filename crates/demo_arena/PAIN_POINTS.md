@@ -137,9 +137,85 @@ system that reads the arena still ran from frame one.
 asset reorders the host startup, and Bevy does not help you notice. A `#[derive(Resource)]`
 that arrives late is indistinguishable from one that never arrives until the panic or the
 validation spam tells you.
+## A belief being refreshed is logged as a fault
+
+**Symptom.** The log filled with `reflectmap: Overwrote preexisting value for key ("arena::hive::ContactSlot", "enemy:4294966767")!` at frame rate - 6144 of 7621 lines in one 47 second run, eighty-one percent of it.
+
+**Cause.** `ReflectMap::insert` and `insert_dyn` warn on every overwrite. Overwriting a value is how a *belief* is refreshed: an agent that can see an enemy rewrites that contact every tick it looks at it. The warn level says somebody did something wrong, and here nobody did.
+
+**Fix.** Both paths now `trace!`. A caller that cares whether it overwrote something can compare the old value it gets back; the map cannot guess.
+
+## The clock default is a nominal second, and nothing checks it against the host
+
+**Symptom.** A help request stayed fresh forever; a TTL meant to be twelve seconds expired in under two; freshness ramps measured in seconds behaved as if they were zero.
+
+**Cause.** `DEFAULT_SECONDS_PER_TICK` is `1.0`, while `CraniumClockPlugin` advances one tick per `FixedUpdate` - sixty-four of them a second in this app. So `age_seconds` reported a second per tick, Cranium time ran sixty-four times faster than the wall clock, and a request restamped every tick always looked one tick old.
+
+**Workaround.** `CraniumClock::set_seconds_per_tick` once at startup, from the same constant the TTLs use.
+
+**Fix.** Default the ratio to the fixed timestep, or warn once when it disagrees with the step by more than a little. Being off by sixty-four times is not a tuning detail, and it is invisible: each age looks plausible on its own.
+
+## An ActionHandler runs every fixed step, not once per decision
+
+**Symptom.** Nearly two thousand `call for help` writes in forty-five seconds from two agents: one request, restamped dozens of times a second.
+
+**Cause.** The handler fires each time the tracker ticks the current Action, and the Action stays current until the next decision - half a second here, thirty-two fixed steps. Anything a handler writes is written that many times.
+
+**Workaround.** Make the write idempotent: `request_support` refuses to file while a call is already on the board.
+
+**Fix.** Say it in the docs, or give handlers a once-per-decision hook separate from the per-step one. The natural reading - the handler runs when the Action is picked - is the one that is wrong.
+
+## Putting a second thing in a Context is a registration, not a special case
+
+**Symptom.** Giving agents a facing meant editing every Consideration and ContextFetcher that asks "can I see that": `CanShoot`, `NearestEnemy` and cover planning each had to add `&Facing` to its own query and re-derive visibility itself.
+
+**Cause.** This is a choice the demo made, not a limit of the library. A `Context` is a `ReflectMap`, and a `ReflectMap` holds whatever the Action needs - a heading, a `(Entity, Heading)` pair, a cell - as long as the type has a marker: a `TypePath` struct implementing `ReflectMapTypeMarker`, with a `NAME`, registered once with the app. That marker is what tells the map how to decode the slot. The demo had exactly one (`TargetMarker`) and chose not to grow it, so facing went on the agent as a component instead.
+
+**Note.** Both are defensible, and it is worth knowing which one you are choosing. The price of the component is that every consumer asks the ECS for the heading itself. The price of the marker is five lines plus a registration, and forgetting the registration fails at runtime rather than at compile time, which is the trap.
+
+## `None` from a Consideration is coerced to the minimum, not to a configured default
+
+**Symptom.** Every decision logged `Consideration 'arena::AnswerCall' returned a None score, indicating a nonfatal error. Defaulting to zero score.` for an agent that simply had no call to answer.
+
+**Cause.** Two halves. The first was the demo mistake: a Consideration contract is to return a normalisable number every time, and `None` means "I could not evaluate this" - not "the answer is zero". `answer_call` used it for "nobody is asking", which is the ordinary state of the world. The second is the library: the decision loop coerces `None` to `MIN_CONSIDERATION_SCORE`, and there is no way for the ActionSet to say what the default should be for this Consideration.
+
+**Fix.** The demo answers `Some(0.)` when there is nothing to answer. The library-side improvement is a `default` in the Consideration parameters, applied when the function cannot evaluate, so that "an unusable Context is worth 0.0 here and 1.0 there" is expressible in data rather than in the return type.
+
+## A ContextFetcher cannot take ResMut
+
+**Symptom.** A fetcher that wanted to pick one waypoint at random - `mut chaos: ResMut<SearchChaos>` - refused to compile: `the trait bound ResMut<'_, SearchChaos>: ReadOnlySystemParam is not satisfied`.
+
+**Cause.** `register_context_fetcher` requires a **read-only** set of system params, because fetchers run while the decision loop is enumerating candidates and the loop is not allowed to mutate the world. Considerations are under the same rule. Nothing in the signature or the docs says so; the error names `ReadOnlySystemParam`, which is a trait you have to go and look up before the constraint becomes legible.
+
+**Fix.** The right answer is the one that keeps randomness out of the fetcher entirely: fetch every candidate, and let a Consideration score them by dice (the demo's `arena::WaypointDice` hashes the asking agent, the candidate and the tick). That is what the scoring model is for, and it needs no state at all. The wrong answer, which I tried first and reverted, is making the shared RNG atomic so that a read-only param can still advance it.
+
+## An ActionHandler takes exactly two parameters
+
+**Symptom.** A `Turn` handler that wanted to set `Facing` directly - `fn turn_handler(inputs: ActionHandlerInputs, agents: Query<&mut Facing>, memories: Query<&MemoryComponent>, clock: Res<CraniumClock>)` - refused to compile: `expected function that takes 2 arguments, but it takes 4`.
+
+**Cause.** `register_action_handler` accepts a function of `(ActionHandlerInputs, Commands)` and nothing else, while `register_consideration` and `register_context_fetcher` happily take any number of system parameters. The asymmetry is invisible from the call site: all three read as `register_*(fn, NAME)`, and only one of them is signature-constrained.
+
+**Fix.** The demo writes an intent component and applies it in a separate system (`brain::face_targets`). That turned out better than a direct write - the intent carries "not applied yet" so the apply step needs no deferred command, which is exactly the window where a queued removal lands on a respawned entity - but it was discovered by the compiler rather than by the design.
+
+## A curve name that does not resolve drops the whole Action
+
+**Symptom.** `TakeCover` and `Advance` stopped being picked entirely. The arena looked lively, because the other five Actions carried on.
+
+**Cause.** The ActionSet said `curve: "InverseLinear"`, and the registry only knows `AntiLinear`. The decision loop warns `failed to resolve Curve key CurveIdentifier("InverseLinear") to a SupportedUtilityCurve, skipping ActionTemplate "TakeCover"!` at WARN level - once per decision, per agent - and carries on. None of those lines is an error, and the symptom (an Action that is never chosen) is two steps from its cause.
+
+**Fix.** Use the documented names: `Linear`, `AntiLinear`, `Square`, `AntiSquare`, `Triangle`, `AntiTriangle`, `QuadGauss`, `AntiQuadGauss`, `ExponentialIn`, `AntiExponentialIn`, `ConstZero`, `ConstHalf`, `ConstMax`, `AtLeast`, `LessThan`, `Equals`, `NotEquals`. A data-driven ActionSet should fail at load time for an unresolvable key: the failure mode is an Action that quietly does not exist, and no host checks for that.
+
+## Personality is per-host, and every host writes it again
+
+**Symptom.** Every agent behaved identically in identical situations; the squad never split into a bold one and a careful one.
+
+**Cause.** The old DM version of the library had a `Personality` - named floats rolled per agent from a template - and Considerations read it for per-agent variance. Cranium has no equivalent, so a Consideration can only answer from the shared state of the world, and six agents pick the same Action in the same circumstances.
+
+**Fix.** The demo writes the forty lines itself: `agents::Personality`, one `courage` trait, read by `arena::Commitment`. It is the sort of thing every game reimplements: named floats per agent, queryable from a Consideration, defaulting to a neutral 1.0 rather than 0.0 so a missing trait does not zero an Action. A core `Personality` plus a `WeightedByPersonality` wrapper would remove that duplication for every host.
+
 ## Discoverability is the recurring theme
 
-Six of the entries above are the same complaint in different clothes: the type is public but the
+Fifteen of the entries above are the same complaint in different clothes: the type is public but the
 path is not the obvious one; the method exists but the trait is not imported; the plugin exists but
 is not the one you added; the resource is missing but unnamed. None of these is a design flaw in the
 AI - they are documentation and packaging flaws, and each one cost time during the demo build.

@@ -17,18 +17,104 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 mod agents;
 mod brain;
 mod combat;
+mod cover;
 mod grid;
+mod hive;
 mod movement;
 mod render;
+mod senses;
+mod vision;
+mod waypoints;
 
 use bevy::prelude::*;
 use cranium_bevy_plugin::CraniumPlugin;
 use cranium_core::action_runtime::{ActionTrackerSpawnConfig, TickBasedActionTrackerPlugin, UserDefaultActionTrackerSpawnConfig};
+use cranium_core::clock::CraniumClock;
 use cranium_core::events::NoDecisionMessage;
 use cranium_actionset_loader::LoadActionSetRequest;
 use cranium_core::smart_object::ActionSetStore;
 
 use agents::{Agent, Health, Position, Team, TeamSetup};
+
+/// Commands for an entity, but only if it still exists.
+///
+/// Every system here is handed entities by a query, and any of them can be gone by the time its
+/// commands are applied: an agent that dies is despawned in the same frame, and a round reset
+/// despawns the whole field from under everyone. `Commands::entity` treats that as a bug and
+/// panics - which it is, in a system that forgot - but the demo asks first, and a stale intent
+/// becomes a no-op instead of the end of the run.
+pub(crate) trait IfAlive {
+    fn if_alive(&mut self, entity: Entity) -> Option<EntityCommands<'_>>;
+}
+
+impl IfAlive for Commands<'_, '_> {
+    fn if_alive(&mut self, entity: Entity) -> Option<EntityCommands<'_>> {
+        self.get_entity(entity).ok()
+    }
+}
+
+/// Everything that reads or writes agents during a frame.
+///
+/// The round reset is ordered after this set, which makes Bevy flush the set's deferred commands
+/// before the reset despawns anything. Without that edge a queued intent can be applied against an
+/// entity the reset has already despawned - and worse, one whose index has been reused by the next
+/// round roster, which is how a removal ends up aimed at generation 1 of somebody else.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct AgentSystems;
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[derive(Component)]
+    struct Touched;
+
+    #[derive(Resource)]
+    struct Stale(Entity);
+
+    /// A system holding an entity that died before its commands landed must drop the intent.
+    ///
+    /// This is the shape of the panic that ended a run: a planner queued a component removal for
+    /// an agent that death (or a round reset) had already despawned. `Commands::entity` panics on
+    /// that; `if_alive` reports it and the intent goes nowhere.
+    #[test]
+    fn a_stale_intent_is_dropped_instead_of_panicking() {
+        let mut app = App::new();
+
+        app.add_systems(Update, |mut commands: Commands, stale: Res<Stale>| {
+            if let Some(mut target) = commands.if_alive(stale.0) {
+                target.insert(Touched);
+            }
+        });
+
+        let entity = app.world_mut().spawn_empty().id();
+        app.world_mut().despawn(entity);
+        app.insert_resource(Stale(entity));
+
+        app.update();
+
+        assert!(app.world().get_entity(entity).is_err());
+    }
+
+    /// The same guard must still do its job while the entity is alive.
+    #[test]
+    fn a_live_intent_still_lands() {
+        let mut app = App::new();
+
+        app.add_systems(Update, |mut commands: Commands, stale: Res<Stale>| {
+            if let Some(mut target) = commands.if_alive(stale.0) {
+                target.insert(Touched);
+            }
+        });
+
+        let entity = app.world_mut().spawn_empty().id();
+        app.insert_resource(Stale(entity));
+
+        app.update();
+
+        assert!(app.world().get::<Touched>(entity).is_some());
+    }
+}
 
 /// Arena shape, in cells. Wide enough that cover matters, small enough that agents meet quickly.
 const ARENA_WIDTH: i32 = 40;
@@ -37,6 +123,10 @@ const COVER_BLOCKS: usize = 22;
 
 /// The ActionSet, as an asset: loaded through the plugin loader rather than built in code.
 const ASSET_PATH: &str = "arena.actionset";
+
+/// The waypoint menu, loaded as its own asset: a SmartObject advertises an ActionSet, and the
+/// store is keyed by that set's name.
+const PATROL_ASSET_PATH: &str = "patrol.actionset";
 
 /// Two teams, three agents each.
 const ROSTER: [TeamSetup; 2] = [
@@ -65,6 +155,16 @@ pub struct Seed(pub u64);
 pub struct RoundReset {
     pub winner: Option<u8>,
     pub seed: u64,
+}
+
+/// Tells Cranium what a tick is worth.
+///
+/// Cranium default is one nominal second per tick, while a tick here is one `FixedUpdate` step at
+/// sixty-four to the second. Without this every TTL and every belief age reads sixty-four times
+/// shorter than the number says, and a freshness window measured in seconds collapses to a few
+/// frames - which is exactly how a request stayed perpetually fresh.
+fn calibrate_clock(mut clock: ResMut<CraniumClock>) {
+    clock.set_seconds_per_tick(1.0 / hive::TICKS_PER_SECOND as f64);
 }
 
 fn main() {
@@ -98,6 +198,8 @@ fn main() {
     // starts with no line of sight, is the very first tick.
     .add_message::<NoDecisionMessage>()
     .add_message::<RoundReset>()
+    // Every sense reports through this one message, so storage does not grow a branch per sense.
+    .add_message::<senses::Perceived>()
     // Picked Actions reach an ActionHandler only through an ActionTracker, and a tracker only
     // dispatches if it was spawned as a ticker. Neither the tracker plugin nor the "use a ticker"
     // default is added by `CraniumPlugin`, so both are wiring the host has to do - without the
@@ -108,32 +210,63 @@ fn main() {
     })
     .insert_resource(Seed(seed))
     .init_resource::<RoundGuard>()
-    .init_resource::<brain::SightMemory>()
+    .init_resource::<hive::TeamHive>()
     .init_resource::<combat::Tracers>()
+    .init_resource::<render::ViewConeMaterials>()
     .insert_resource(brain::SearchChaos::seeded(seed))
     .insert_resource(ClearColor(Color::srgb(0.02, 0.02, 0.03)))
-    .add_systems(Startup, spawn_first_round)
+    .add_systems(Startup, (calibrate_clock, spawn_first_round))
     .add_systems(Update, begin_first_round)
     .add_systems(Update, (
         render::attach_agent_sprites.run_if(resource_exists::<grid::Arena>),
         render::sync_agent_transforms.run_if(resource_exists::<grid::Arena>),
-        brain::record_sightings.run_if(resource_exists::<grid::Arena>),
+        render::sync_view_cones.run_if(resource_exists::<grid::Arena>),
+        hive::attach_squad_memories.run_if(resource_exists::<grid::Arena>),
+        // The senses propose, the recorder disposes: chained so this frame's perceptions are all
+        // in before the memory they feed is read by a decision.
+        (
+            senses::vision_sense,
+            senses::proprioception_sense,
+            senses::remember_perceptions,
+        )
+            .chain()
+            .run_if(resource_exists::<grid::Arena>),
+        cover::scan_cover.run_if(resource_exists::<grid::Arena>),
+        brain::request_support.run_if(resource_exists::<grid::Arena>),
         brain::request_decisions,
         // Gated on the arena existing: the round now waits for the ActionSet asset, so for the
         // first few frames there is no arena and nothing to plan against.
-        movement::plan_routes.run_if(resource_exists::<grid::Arena>),
-        movement::plan_cover_routes.run_if(resource_exists::<grid::Arena>),
-        movement::plan_patrol_routes.run_if(resource_exists::<grid::Arena>),
-        movement::plan_wander_routes.run_if(resource_exists::<grid::Arena>),
+        // Nested purely to stay inside the twenty-config tuple limit of `SystemConfigs`; the set
+        // and the flush edge below still apply to everything inside.
+        (
+            movement::plan_routes.run_if(resource_exists::<grid::Arena>),
+            movement::plan_cover_routes.run_if(resource_exists::<grid::Arena>),
+            movement::plan_patrol_routes.run_if(resource_exists::<grid::Arena>),
+            movement::plan_regroup_routes.run_if(resource_exists::<grid::Arena>),
+            movement::plan_wander_routes.run_if(resource_exists::<grid::Arena>),
+            movement::plan_cruise_routes.run_if(resource_exists::<grid::Arena>),
+        ),
+        // Who stands where, then who may step: the snapshot has to be older than the step it
+        // guards, or two agents entering the same cell would both find it free.
+        movement::note_occupancy,
         movement::advance_routes,
+        combat::settle_jitter,
+        brain::face_targets,
+        // After the router: a walking agent faces its step, and only an idle one gets to choose.
+        movement::face_open_ground.run_if(resource_exists::<grid::Arena>),
         combat::draw_tracers.run_if(resource_exists::<grid::Arena>),
         combat::tick_weapons,
         (combat::resolve_shots, combat::remove_dead, combat::check_round_end)
             .chain()
             .run_if(resource_exists::<grid::Arena>),
-        restart_round,
         report_status,
-    ));
+    )
+        .in_set(AgentSystems))
+    // Last, and on the far side of a flush: every intent queued above has been applied by now, so
+    // the reset cannot despawn an agent out from under a command that was already on its way to it.
+    .add_systems(Update, restart_round.after(AgentSystems));
+
+    app.init_resource::<movement::Occupancy>();
 
     brain::register(&mut app);
     combat::register(&mut app);
@@ -165,6 +298,7 @@ fn spawn_first_round(mut commands: Commands) {
     commands.spawn(Camera2d);
 
     commands.trigger(LoadActionSetRequest::new(ASSET_PATH));
+    commands.trigger(LoadActionSetRequest::new(PATROL_ASSET_PATH));
 }
 
 /// Starts the first round once the loader has committed the ActionSet.
@@ -177,7 +311,12 @@ fn begin_first_round(
     seed: Res<Seed>,
     actionsets: Res<ActionSetStore>,
 ) {
-    if *started || !actionsets.map_by_name.contains_key(brain::ACTIONSET) {
+    // Both menus have to be in the store before the first decision: an agent that starts without
+    // the waypoint menu never patrols, and nobody would notice until a round failed to end.
+    if *started
+        || !actionsets.map_by_name.contains_key(brain::ACTIONSET)
+        || !actionsets.map_by_name.contains_key(waypoints::PATROL_ACTIONSET)
+    {
         return;
     }
 
@@ -201,13 +340,20 @@ fn spawn_round(commands: &mut Commands, seed: u64) -> grid::Arena {
 
     render::spawn_arena(commands, &arena, -10.0);
 
-    let placed = agents::spawn_teams(commands, &ROSTER, &arena, &mut rng);
+    let mut placed = agents::spawn_teams(commands, &ROSTER, &arena, &mut rng);
+
+    let agent_cells = placed.clone();
+
+    // Shared scenery: the waypoints are spawned after the roster so no agent stands on one, and
+    // they are the same waypoints for both teams - which is the whole point of them.
+    let waypoints = waypoints::spawn_waypoints(commands, &arena, &mut rng, &mut placed);
 
     info!(
-        "Arena {ARENA_WIDTH}x{ARENA_HEIGHT} with {COVER_BLOCKS} cover blocks; teams {:?} fielded {} agents at {:?}.",
+        "Arena {ARENA_WIDTH}x{ARENA_HEIGHT} with {COVER_BLOCKS} cover blocks; teams {:?} fielded {} agents at {:?}; waypoints {:?}.",
         ROSTER.iter().map(|entry| entry.agents).collect::<Vec<_>>(),
-        placed.len(),
-        placed,
+        agent_cells.len(),
+        agent_cells,
+        waypoints,
     );
 
     arena
@@ -219,7 +365,9 @@ fn restart_round(
     mut resets: MessageReader<RoundReset>,
     mut seed: ResMut<Seed>,
     mut guard: ResMut<RoundGuard>,
-    round: Query<(Entity, Option<&Health>), Or<(With<Agent>, With<Sprite>)>>,
+    // View cones are their own entities rather than children of the agent, so they have to be
+    // listed here or a reset leaves six shadows pointing at nothing.
+    round: Query<(Entity, Option<&Health>), Or<(With<Agent>, With<Sprite>, With<render::ViewCone>)>>,
     mut windows: Query<&mut Window>,
 ) {
     for request in resets.read() {
@@ -230,7 +378,7 @@ fn restart_round(
                 continue;
             }
 
-            commands.entity(entity).despawn();
+            if let Some(mut target) = commands.if_alive(entity) { target.despawn(); }
         }
 
         seed.0 = request.seed;

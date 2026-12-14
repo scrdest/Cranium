@@ -1,0 +1,29 @@
+// The waypoint menu: what a SmartObject can offer an agent.
+//
+// A whole ActionSet for one Action, because that is how the library is shaped: a SmartObject
+// advertises ActionSets, not Actions, and the decision loop merges every ActionSet an AI can see
+// into one menu. Patrol therefore loses or wins against Shoot and TakeCover on its own merit -
+// its priority - rather than by being appended to the agent's list.
+//
+// Deliberately the lowest-priority walk in the demo and above only Wander: an agent with nothing
+// better to do sweeps the shared waypoints, which is what makes two survivors in opposite corners
+// eventually meet instead of circling forever.
+ActionSet(
+    name: "arena::PatrolActions",
+    actions: [
+        ActionTemplate(
+            action_key: "arena::Patrol",
+            name: "Patrol",
+            context_fetcher: "arena::Waypoints",
+            priority: 0.3,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::WaypointDice",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+    ],
+)
