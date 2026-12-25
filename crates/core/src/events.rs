@@ -69,7 +69,8 @@ pub struct AiActionPickedEvent {
     /// The AI that picked this Action for execution. 
     pub entity: Entity,
 
-    /// An index of the corresponding request in the input batch, for re-sorting to deterministic order.
+    /// The tick the request was scored in and its index within that tick's batch, for re-sorting
+    /// to deterministic order. See [`MessageOrderKey`].
     pub message_order_key: MessageOrderKey,
 
     /// The actual details of the decisions.
@@ -132,7 +133,8 @@ pub struct AiActionPickedMessage {
     /// The AI that picked this Action for execution. 
     pub entity: Entity,
 
-    /// An index of the corresponding request in the input batch, for re-sorting to deterministic order.
+    /// The tick the request was scored in and its index within that tick's batch, for re-sorting
+    /// to deterministic order. See [`MessageOrderKey`].
     pub message_order_key: MessageOrderKey,
 
     /// The actual details of the decisions.
@@ -173,7 +175,9 @@ impl AiActionPickedMessage {
 
         Self {
             entity: ai_owner,
-            message_order_key: (0, 0),
+            // Not from the decision loop, so it has no place in request order: sort it after
+            // everything that came out of the loop rather than in front of the whole batch.
+            message_order_key: (u64::MAX, 0),
             payload
         }
     }
@@ -549,7 +553,8 @@ pub struct NoDecisionMessage {
     /// A correlation key for matching responses to requests; optional.
     pub request_key: Option<RequestKey>,
 
-    /// An index of the corresponding request in the input batch, for re-sorting to deterministic order.
+    /// The tick the request was scored in and its index within that tick's batch, for re-sorting
+    /// to deterministic order. See [`MessageOrderKey`].
     pub message_order_key: MessageOrderKey,
 
     /// IMPORTANT: If used, comments are meant to be hardcoded, NUL-TERMINATED strings. 

@@ -1878,15 +1878,27 @@ pub fn record_decisions(
     mut current: Local<std::collections::HashMap<Entity, Entity>>,
 ) {
     // Cranium scores a tick's batch on the thread pool (`par_splat_map`), so the picks that
-    // arrive in a given tick come back in whatever order the chunks finished in - the same picks,
-    // shuffled. Anything the host derives from the *order* of picks is therefore
+    // arrive in a given tick come back in whatever order the chunks of the batch finished in -
+    // the same picks, shuffled. Anything the host derives from the *order* of picks is therefore
     // nondeterministic unless it sorts first. This is the one place that matters here, so the
-    // buffer is normalised by entity before a single entry is recorded.
+    // buffer is normalised before a single entry is recorded.
     let mut batch: Vec<&AiActionPickedMessage> = picks.read().collect();
 
-    // By slot, not by entity index: the index is recycled between rounds, so sorting by it orders
-    // the two runs differently and the history drifts even when the picks agree.
-    batch.sort_by_key(|pick| slots.get(pick.entity).map(|slot| slot.0).unwrap_or(u8::MAX));
+    // By the message order key alone: the tick the batch was scored plus the request's own index
+    // in that batch, so it is unique per pick and ordered the way the decisions were *asked for*
+    // - whichever worker answered first. That is the canonical order, and it is the one the log
+    // lines are read in.
+    //
+    // Slot is the tie-break for the keys that are not from the loop: a hand-built message carries
+    // `(u64::MAX, 0)`, and several of those would otherwise sort on arrival order. Slot rather
+    // than entity index, because the index is recycled between rounds and sorting by it would
+    // order the two runs differently even when the picks agree.
+    batch.sort_by_key(|pick| {
+        (
+            pick.message_order_key,
+            slots.get(pick.entity).map(|slot| slot.0).unwrap_or(u8::MAX),
+        )
+    });
 
     for pick in batch {
         // Diagnostic: the pick stream, now in a stable order.
@@ -2217,20 +2229,6 @@ fn hunting(
 /// search footprint is always computed from the freshest report.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct PatrolTo(pub Entity);
-
-fn search_handler(inputs: ActionHandlerInputs, mut commands: Commands) {
-    let (ai, _pawn, ctx) = inputs;
-
-    let Some(target) = ctx.map.get::<TargetMarker>(TARGET_KEY.into()) else {
-        return;
-    };
-
-    let Ok(mut agent) = commands.get_entity(ai) else {
-        return;
-    };
-
-    agent.insert(PatrolTo(*target));
-}
 
 /// A context that needs no target: the agent itself.
 /// 

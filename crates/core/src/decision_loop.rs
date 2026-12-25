@@ -115,6 +115,19 @@ impl DecisionEngineConfig {
     pub fn get_max_decision_tasks(&self) -> Option<usize> {
         self.max_decisions_tasks.map(|v| v.max(1))
     }
+
+    /// Sets how many threads the decision loop may use.
+    ///
+    /// `None` hands the choice back to the loop (it scales to the pool), `Some(n)` caps it at `n`
+    /// threads - clamped to at least one, because zero threads is not a throughput setting.
+    /// `Some(1)` is the serial evaluation: one chunk, one task, one thread.
+    ///
+    /// Only consulted when the `parallelism` feature is compiled in; without it the loop is
+    /// locked to a single task whatever this says.
+    pub fn set_max_decision_tasks(&mut self, tasks: Option<usize>) -> &mut Self {
+        self.max_decisions_tasks = tasks.map(|v| v.max(1));
+        self
+    }
 }
 
 /// Correction formula as per the GDC 2015 "Building a Better Centaur AI" 
@@ -235,13 +248,28 @@ pub fn decision_engine(
 ) {
     let maybe_thread_pool = bevy::tasks::ComputeTaskPool::try_get();
 
+    // The order key is stamped per *request*, here, before the batch is handed to the pool.
+    //
+    // It cannot be derived inside the worker: the only index a chunked map hands out is the
+    // chunk's, which every request in that chunk shares - and with a single task (a build
+    // without `parallelism`, or `Some(1)`) the whole batch is one chunk and the key would be a
+    // constant. Stamping the request's own position in the batch gives every pick a distinct key
+    // that is monotonic in the order the decisions were asked for, whichever worker answers
+    // first - so a consumer can sort on the key alone and get the batch order back.
+    let tick = clock.tick();
+
+    let request_pool: Vec<(&AiDecisionRequestedMessage, MessageOrderKey)> = request_queue
+        .batch
+        .iter()
+        .enumerate()
+        .map(|(index, request)| (request, (tick, index)))
+        .collect();
+
     match maybe_thread_pool {
         Some(thread_pool) => {
             #[cfg(feature = "logging")]
             bevy::log::debug!("decision_engine: ComputeTaskPool available, parallelizing...");
 
-            let request_pool: Vec<&AiDecisionRequestedMessage> = request_queue.batch.iter().collect();
-            
             let max_tasks = if cfg!(feature = "parallelism") {
                 // If the parallelism feature is enabled, this evaluation can be concurrent.
                 // 
@@ -262,12 +290,12 @@ pub fn decision_engine(
             request_pool.par_splat_map(
                 thread_pool,
                 max_tasks,
-                |idx, rq_chunk| {
-                    for request in rq_chunk.iter() {
+                |_chunk_index, rq_chunk| {
+                    for (request, message_order_key) in rq_chunk.iter() {
                         parallel_commands.command_scope(|mut commands| {
                             run_decision_for_request(
                                 request,
-                                (clock.tick(), idx), 
+                                *message_order_key,
                                 world_ref,
                                 &actionset_store,
                                 &context_fetcher_system_map,
@@ -292,11 +320,11 @@ pub fn decision_engine(
             bevy::log::debug!("decision_engine: ComputeTaskPool unavailable, using sequential path...");
             
             parallel_commands.command_scope(|mut commands| {
-                for (idx, request) in request_queue.batch.iter().enumerate() {
+                for (request, message_order_key) in request_pool.iter() {
                     // Factored out the per-request logic to a separate function:
                     run_decision_for_request(
                         request,
-                        (clock.tick(), idx), 
+                        *message_order_key,
                         world_ref,
                         &actionset_store,
                         &context_fetcher_system_map,

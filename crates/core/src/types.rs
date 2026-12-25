@@ -124,4 +124,12 @@ pub type RequestKey = u64;
 
 /// A key used to provide a canonical ordering to decision messages based on *request* time, 
 /// rather than *response* time - to re-serialize the results of parallelized decisions downstream.
+///
+/// The first element is the Cranium tick whose batch the request was scored in; the second is the
+/// request's own index within that batch. Unique per request, and monotonic in request order - so
+/// sorting by this key alone restores the order the decisions were *asked for*, whatever order the
+/// workers answered in.
+///
+/// A message that did not come out of the decision loop at all (hand-built, or raised by a host)
+/// carries `(u64::MAX, 0)` and therefore sorts after every real pick.
 pub type MessageOrderKey = (u64, usize);

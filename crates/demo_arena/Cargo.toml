@@ -39,6 +39,14 @@ default = ["logging", "telemetry"]
 
 logging = ["cranium-core/logging"]
 
+# Scores the decision batch on the thread pool instead of one chunk at a time. Off by default:
+# with it off the decision loop is locked to a single task, which is the deterministic path.
+# With it on the picks still come back in a canonical order - core stamps each one with its
+# (tick, chunk) message order key and `brain::record_decisions` sorts by it - so a round plays
+# out the same way either way; the number of threads can be capped at runtime with
+# `ARENA_DECISION_TASKS` (unset = the pool's own choice, 1 = serial).
+parallelism = ["cranium-core/parallelism"]
+
 # Round telemetry: the per-round metrics line (blind and rear shots, kills by arc, squad cover,
 # pick mix). On by default because it is how the demo is measured - and a feature so the logging
 # can be dropped from a release build with `--no-default-features --features logging` rather than

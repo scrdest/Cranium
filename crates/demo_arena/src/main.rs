@@ -44,6 +44,7 @@ use bevy::prelude::*;
 use cranium_bevy_plugin::CraniumPlugin;
 use cranium_core::action_runtime::{ActionTrackerSpawnConfig, TickBasedActionTrackerPlugin, UserDefaultActionTrackerSpawnConfig};
 use cranium_core::clock::CraniumClock;
+use cranium_core::decision_loop::DecisionEngineConfig;
 use cranium_core::events::{AiActionPickedMessage, NoDecisionMessage};
 use cranium_core::schedule::CraniumAiUpdateStage;
 use cranium_actionset_loader::LoadActionSetRequest;
@@ -51,6 +52,28 @@ use cranium_core::smart_object::ActionSetStore;
 
 use agents::{Agent, Health, Position, Team, TeamSetup};
 
+
+/// The decision engine's configuration, with the one knob the demo cares about taken from the
+/// environment.
+///
+/// `ARENA_DECISION_TASKS`: unset means "whatever the pool decides" (the default), a number caps
+/// the decision batch at that many threads, and `1` is the strictly serial evaluation. Separate
+/// from the `parallelism` feature on purpose - the feature decides whether the batch *may* be
+/// split at all, this decides how finely - and a build without the feature ignores it.
+///
+/// Nothing here affects the round: the picks are sorted by their message order key, so the same
+/// seed plays the same fight whatever the thread count.
+fn decision_engine_config() -> DecisionEngineConfig {
+    let tasks = std::env::var("ARENA_DECISION_TASKS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok());
+
+    let mut config = DecisionEngineConfig::default();
+
+    config.set_max_decision_tasks(tasks);
+
+    config
+}
 
 fn main() {
     // `arena [base seed] [round]`: the round argument exists so a specific arena can be reached
@@ -126,6 +149,12 @@ fn main() {
     .insert_resource(UserDefaultActionTrackerSpawnConfig {
         config: Some(ActionTrackerSpawnConfig::builder().set_use_ticker(true).build()),
     })
+    // Replaces the plugin's default config. The only knob here is how much of the decision batch
+    // runs at once: `ARENA_DECISION_TASKS=n` caps it at n threads, `=1` makes it strictly serial,
+    // unset leaves the pool to choose. It only has any effect in a build with the `parallelism`
+    // feature on - without it core locks the loop to one task whatever this says. Ordering of the
+    // picks does not depend on it either way: they are sorted by their message order key.
+    .insert_resource(decision_engine_config())
     .insert_resource(Seed(seed))
     .insert_resource(RunSeed { base, round })
     .insert_resource(team_actions)
