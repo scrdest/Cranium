@@ -17,12 +17,11 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::prelude::*;
 
 use cranium_core::clock::CraniumClock;
-use cranium_core::memories::{Memory, MemoryComponent, MemoryTick};
+use cranium_core::memories::MemoryComponent;
 
 use crate::agents::{Agent, Facing, Position, Team};
 use crate::grid::{Arena, Dir};
 use crate::hive::TeamHive;
-use crate::IfAlive;
 use crate::vision;
 
 /// Which sense reported a perception.
@@ -66,21 +65,26 @@ pub const NEAR_MISS_RADIUS: f32 = 1.0;
 pub const HEARING_RANGE: i32 = crate::vision::RANGE;
 
 /// One thing an agent perceived this frame, from whichever sense perceived it.
+///
+/// `friendly` says which memory the recorder should file it in: an enemy is shared knowledge
+/// filed under `enemy:`, a squad-mate is a private sighting filed under `friendly:`.
 #[derive(Message, Debug, Clone, Copy)]
 pub struct Perceived {
     pub observer: Entity,
     pub target: Entity,
     pub cell: (i32, i32),
     pub sense: Sense,
+    pub friendly: bool,
 }
 
 /// How far proprioception reaches, in cells. One: the ring around the body.
 pub const PROPRIOCEPTION_RADIUS: i32 = 1;
 
-/// Vision: every enemy the view cone contains.
+/// Vision: every enemy and every squad-mate the view cone contains.
 ///
-/// Own team is never reported: a sense that announced your own squadmates would have the recorder
-/// filing them as enemies.
+/// Friendlies are reported too, flagged rather than dropped: an agent that has actually looked
+/// at its squad has a view of where its squad is, and an agent that has not has not. That is
+/// what makes the visual odds estimate a belief rather than a read-out.
 pub fn vision_sense(
     arena: Res<Arena>,
     agents: Query<(Entity, &Position, &Team, &Facing), With<Agent>>,
@@ -88,7 +92,7 @@ pub fn vision_sense(
 ) {
     for (observer, here, team, facing) in agents.iter() {
         for (target, there, target_team, _) in agents.iter() {
-            if team.0 == target_team.0 {
+            if target == observer {
                 continue;
             }
 
@@ -101,6 +105,7 @@ pub fn vision_sense(
                 target,
                 cell: there.cell(),
                 sense: Sense::Sight,
+                friendly: team.0 == target_team.0,
             });
         }
     }
@@ -139,6 +144,7 @@ pub fn proprioception_sense(
                 target,
                 cell: there.cell(),
                 sense: Sense::Proprioception,
+                friendly: false,
             });
         }
     }
@@ -149,7 +155,6 @@ pub fn proprioception_sense(
 /// Nothing is shared here. Telling the squad is an Action, because a report costs a decision and
 /// should not happen as a reflex.
 pub fn remember_perceptions(
-    mut commands: Commands,
     mut perceived: MessageReader<Perceived>,
     memories: Query<&MemoryComponent>,
     clock: Res<CraniumClock>,
@@ -162,34 +167,28 @@ pub fn remember_perceptions(
             continue;
         };
 
-        // Tested before the write lands, so this is genuinely "news" rather than "still true".
-        let already = known(&memory.0, perception.target, tick);
-
-        hive.remember_sighting(
-            &memory.0,
-            perception.target,
-            perception.cell,
-            tick,
-            perception.sense,
-        );
-
-        // A sighting is news, and news is worth a decision: an agent that has just found an enemy
-        // should look at where it is standing rather than keep walking into the firing line. Only
-        // for news it did not already have - an enemy held in sight is not a fresh reason to
-        // reconsider every frame.
-        if !already {
-            if let Some(mut observer) = commands.if_alive(perception.observer) {
-                observer.insert(crate::brain::Startled);
-            }
+        match perception.friendly {
+            true => hive.remember_friend(
+                &memory.0,
+                perception.target,
+                perception.cell,
+                tick,
+                perception.sense,
+            ),
+            false => hive.remember_sighting(
+                &memory.0,
+                perception.target,
+                perception.cell,
+                tick,
+                perception.sense,
+            ),
         }
-    }
-}
 
-/// Whether this agent already knew about that enemy a moment ago.
-fn known(memory: &Memory, enemy: Entity, tick: u64) -> bool {
-    memory
-        .read::<crate::hive::ContactSlot>(crate::hive::contact_key(enemy), MemoryTick(tick))
-        .is_some()
+        // Nothing is flagged here any more. Finding an enemy used to insert a `Startled` marker;
+        // the reaction is now derived from this same Memory by `brain::track_known_enemies`, and
+        // `brain::request_decisions` reacts to the count changing. One mechanism instead of two,
+        // and it also covers a contact a squad-mate reported rather than one seen first-hand.
+    }
 }
 
 /// The one cell this agent cannot feel: directly behind it.

@@ -116,6 +116,46 @@ impl ActionHistory {
         self.entries.clear();
     }
 
+    /// Closes out the Action currently running, in place.
+    ///
+    /// The counterpart to `record`: a host that knows an Action ended - finished its route,
+    /// applied its turn, gave up - says so here rather than pushing a second entry for the same
+    /// run. Nothing else can turn a `Running` entry into a `Succeeded` or `Failed` one, and
+    /// [`recency_penalty`] reads exactly those two outcomes to stop an Action being retried the
+    /// moment it is done, so without this the anti-perseveration half of the module cannot fire.
+    ///
+    /// Returns a copy of the entry that was concluded, or `None` when nothing was running.
+    pub fn conclude(&mut self, outcome: Outcome) -> Option<HistoryEntry> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.outcome == Outcome::Running)?;
+
+        entry.outcome = outcome;
+
+        Some(entry.clone())
+    }
+
+    /// Closes out a specific Action, if it is the one running.
+    ///
+    /// [`conclude`](Self::conclude) assumes the caller knows that whatever is running has ended,
+    /// which is true of a pick superseding it but not of a host reacting to one Action's own
+    /// effect - a system that applies a turn runs every tick, and by then the AI may well have
+    /// moved on to something else. This version says "that Action is done", and does nothing if
+    /// that Action is not the incumbent.
+    pub fn conclude_action(&mut self, action: &ActionId, outcome: Outcome) -> Option<HistoryEntry> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| entry.outcome == Outcome::Running && entry.action == *action)?;
+
+        entry.outcome = outcome;
+
+        Some(entry.clone())
+    }
+
     /// The entries, oldest first.
     pub fn entries(&self) -> &[HistoryEntry] {
         self.entries.as_slice()
@@ -283,5 +323,78 @@ impl Plugin for HysteresisPlugin {
         app.init_resource::<CraniumClock>()
             .register_consideration(incumbent_affinity, INCUMBENT_AFFINITY_KEY)
             .register_consideration(recency_penalty, RECENCY_PENALTY_KEY);
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn entry(action: &str, outcome: Outcome) -> HistoryEntry {
+        HistoryEntry {
+            action: ActionId::from_string(String::from(action)),
+            context: ActionContextRef::new(crate::context::Context {
+                map: Default::default(),
+            }),
+            tick: 0,
+            outcome,
+        }
+    }
+
+    #[test]
+    fn concluding_closes_out_the_running_entry() {
+        let mut history = ActionHistory::new();
+
+        history.record(entry("arena:turn", Outcome::Running));
+
+        let concluded = history
+            .conclude(Outcome::Succeeded)
+            .expect("something was running");
+
+        assert_eq!(concluded.outcome, Outcome::Succeeded);
+        // No longer running, so there is no incumbent left to defend.
+        assert!(history.incumbent().is_none());
+    }
+
+    #[test]
+    fn concluding_an_empty_history_is_not_an_error() {
+        let mut history = ActionHistory::new();
+
+        assert!(history.conclude(Outcome::Failed).is_none());
+    }
+
+    #[test]
+    fn conclude_action_ignores_an_action_that_is_not_running() {
+        let mut history = ActionHistory::new();
+
+        history.record(entry("arena:advance", Outcome::Running));
+        history.record(entry("arena:turn", Outcome::Cancelled));
+
+        // The Turn is not the incumbent any more, so asking to finish it changes nothing.
+        assert!(history
+            .conclude_action(
+                &ActionId::from_string(String::from("arena:turn")),
+                Outcome::Succeeded
+            )
+            .is_none());
+
+        // The Advance still is, and is still running.
+        assert_eq!(history.incumbent().unwrap().outcome, Outcome::Running);
+    }
+
+    #[test]
+    fn the_newest_running_entry_is_the_one_concluded() {
+        let mut history = ActionHistory::new();
+
+        history.record(entry("arena:advance", Outcome::Running));
+        history.record(entry("arena:turn", Outcome::Running));
+
+        let concluded = history.conclude(Outcome::Cancelled).unwrap();
+
+        assert_eq!(concluded.action, ActionId::from_string(String::from("arena:turn")));
+        assert_eq!(
+            history.incumbent().unwrap().action,
+            ActionId::from_string(String::from("arena:advance"))
+        );
     }
 }

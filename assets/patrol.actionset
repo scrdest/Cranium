@@ -5,9 +5,10 @@
 // into one menu. Patrol therefore loses or wins against Shoot and TakeCover on its own merit -
 // its priority - rather than by being appended to the agent's list.
 //
-// Deliberately the lowest-priority walk in the demo and above only Wander: an agent with nothing
-// better to do sweeps the shared waypoints, which is what makes two survivors in opposite corners
-// eventually meet instead of circling forever.
+// On the ladder in `arena.actionset`: a patrol is normal life (3), the same class as claiming
+// the point, above idle (1.5) and below the fight (5 and up). It is the lowest-priority *walk* in
+// the demo: an agent with nothing better to do sweeps the shared waypoints, which is what makes
+// two survivors in opposite corners eventually meet instead of circling forever.
 ActionSet(
     name: "arena::PatrolActions",
     actions: [
@@ -15,10 +16,45 @@ ActionSet(
             action_key: "arena::Patrol",
             name: "Patrol",
             context_fetcher: "arena::Waypoints",
-            priority: 0.3,
+            priority: 3.0,
             considerations: [
                 ConsiderationData(
                     consideration: "arena::WaypointDice",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // Which waypoint: the one that keeps the squad together, unless this is the Point
+                // Man, whose patrol route is its own business. Score is 1.0 for a waypoint that
+                // closes the gap to the nearest teammate, 0.1 for one that opens it.
+                ConsiderationData(
+                    consideration: "arena::Cohesion",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // And which bucket: a waypoint in ground the squad already holds, never one two
+                // sectors away. The leash is what makes a patrol a sweep of the squad's own area
+                // rather than a tour of the map.
+                ConsiderationData(
+                    consideration: "arena::SquadLeash",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // No patrolling through a firefight. "In contact" is a known enemy with a clear
+                // line to the cell the agent is standing on, and FreeToWalk is zero for that cell - a veto:
+                // sweeping waypoints is what an agent does when nothing is looking at it.
+                ConsiderationData(
+                    consideration: "arena::FreeToWalk",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // And no patrolling out of cover that is already holding. Tucked in and unseen,
+                // the agent stays: the sweep is what happens before the fight, or after it.
+                ConsiderationData(
+                    consideration: "arena::Unsettled",
                     min: 0.0,
                     max: 1.0,
                     curve: "Linear",

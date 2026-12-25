@@ -147,12 +147,21 @@ impl Arena {
         open
     }
 
-    /// Breadth-first search from `from` to `to`, returning the cells to walk through.
-    /// 
+    /// Cheapest-first search from `from` to `to`, returning the cells to walk through.
+    ///
     /// The result excludes the start and includes the goal, so its length is the number of steps an
-    /// agent has to take. Breadth-first rather than A*: the grid is forty cells wide, every edge
-    /// costs one, and a queue that is obviously correct is worth more here than a heuristic.
-    /// 
+    /// agent has to take.
+    ///
+    /// This used to be breadth-first on the grounds that every edge costs one and the map is small.
+    /// Neither holds any more: the map grew, and a step through the middle of a firefight is not
+    /// worth the same as a step behind a wall. `extra` is what a caller thinks each cell is worth on
+    /// top of the step itself - one entry per cell, indexed like the arena, empty for uniform cost.
+    ///
+    /// Dijkstra rather than A*: admissible heuristics are easy to get subtly wrong on a grid with
+    /// arbitrary edge weights, and a wrong one does not fail loudly, it just returns routes that are
+    /// occasionally bad. At these sizes the queue is not the expensive part - the threat field is
+    /// built once and read 1404 times.
+    ///
     /// `blocked` lets a caller treat cells occupied by other agents as impassable - an agent
     /// walking into a teammate is not a route, it is a traffic jam.
     pub fn path(
@@ -160,6 +169,21 @@ impl Arena {
         from: (i32, i32),
         to: (i32, i32),
         blocked: &[(i32, i32)],
+    ) -> Option<Vec<(i32, i32)>> {
+        self.route(from, to, blocked, &[])
+    }
+
+    /// [`Arena::path`] with a price per cell.
+    ///
+    /// `extra` is either empty (every cell costs the same) or one entry per cell of the arena. The
+    /// cost of stepping into a cell is `1 + extra[cell]`, so a detour is worth taking exactly when it
+    /// is shorter than the price of walking through.
+    pub fn route(
+        &self,
+        from: (i32, i32),
+        to: (i32, i32),
+        blocked: &[(i32, i32)],
+        extra: &[u32],
     ) -> Option<Vec<(i32, i32)>> {
         if from == to {
             return Some(Vec::new());
@@ -170,33 +194,56 @@ impl Arena {
         }
 
         let count = (self.width * self.height) as usize;
-        let mut came_from: Vec<Option<usize>> = vec![None; count];
-        let mut seen = vec![false; count];
+
+        debug_assert!(extra.is_empty() || extra.len() == count, "one price per cell");
 
         let start = self.index(from.0, from.1)?;
         let goal = self.index(to.0, to.1)?;
 
-        seen[start] = true;
+        let mut came_from: Vec<Option<usize>> = vec![None; count];
+        let mut cheapest: Vec<u32> = vec![u32::MAX; count];
 
-        let mut queue = std::collections::VecDeque::new();
-        queue.push_back(from);
+        cheapest[start] = 0;
 
-        while let Some(cell) = queue.pop_front() {
+        // Ties are broken by cell index, so the same map and the same prices always give the same
+        // route - which is what makes a bad route a thing that can be reproduced from a seed.
+        let mut queue = std::collections::BinaryHeap::new();
+        queue.push(std::cmp::Reverse((0u32, start)));
+
+        while let Some(std::cmp::Reverse((cost, current))) = queue.pop() {
+            if current == goal {
+                return Some(self.unwind(&came_from, start, goal));
+            }
+
+            // A stale entry: a cheaper way to this cell was found after this one was queued.
+            if cost > cheapest[current] {
+                continue;
+            }
+
+            let cell = (current as i32 % self.width, current as i32 / self.width);
+
             for next in self.neighbours(cell) {
                 let Some(index) = self.index(next.0, next.1) else { continue; };
 
-                if seen[index] || blocked.contains(&next) {
+                if blocked.contains(&next) {
                     continue;
                 }
 
-                seen[index] = true;
-                came_from[index] = self.index(cell.0, cell.1);
+                let price = match extra.is_empty() {
+                    true => 1,
+                    false => 1 + extra[index],
+                };
 
-                if index == goal {
-                    return Some(self.unwind(&came_from, start, goal));
+                let step = cost.saturating_add(price);
+
+                if step >= cheapest[index] {
+                    continue;
                 }
 
-                queue.push_back(next);
+                cheapest[index] = step;
+                came_from[index] = Some(current);
+
+                queue.push(std::cmp::Reverse((step, index)));
             }
         }
 
@@ -233,6 +280,18 @@ impl Arena {
     /// A line that passes exactly through a grid corner tests the two cells either side of it as
     /// well as the one beyond, so a corner between two walls is solid rather than a pinhole.
     pub fn has_line_of_sight(&self, from: (i32, i32), to: (i32, i32)) -> bool {
+        self.line_of_sight(from, to, &[])
+    }
+
+    /// [`Arena::has_line_of_sight`] with extra cells that end a line as surely as walls do.
+    ///
+    /// Used for "is a squad-mate standing in the way": someone's back is an obstruction for the
+    /// same reason a pillar is - nothing an agent wants to look at or shoot is visible through it -
+    /// but it is not part of the map, so it cannot be a wall. Same traversal, one more kind of
+    /// solid cell.
+    pub fn line_of_sight(&self, from: (i32, i32), to: (i32, i32), blocked: &[(i32, i32)]) -> bool {
+        let solid = |cell: (i32, i32)| self.is_wall(cell.0, cell.1) || blocked.contains(&cell);
+
         let (dx, dy) = (to.0 - from.0, to.1 - from.1);
 
         if dx == 0 && dy == 0 {
@@ -266,7 +325,7 @@ impl Arena {
             if (next_x - next_y).abs() < 1e-6 {
                 // Exactly through a corner: the cells either side are grazed as well as the one
                 // beyond, so any of the three being solid breaks the line.
-                if self.is_wall(x + step_x, y) || self.is_wall(x, y + step_y) {
+                if solid((x + step_x, y)) || solid((x, y + step_y)) {
                     return false;
                 }
 
@@ -282,7 +341,7 @@ impl Arena {
                 next_y += delta_y;
             }
 
-            if self.is_wall(x, y) {
+            if solid((x, y)) {
                 return false;
             }
         }
@@ -309,6 +368,19 @@ impl Dir {
     /// This direction as a bit, for packing a set of sides into a byte.
     pub const fn bit(self) -> u8 {
         1 << (self as u8)
+    }
+
+    /// The direction behind this one.
+    ///
+    /// Used by the round telemetry to say whether a shot came from an agent's back, which is a
+    /// different question from whether it was inside the cone - the cone is wider than "in front".
+    pub const fn opposite(self) -> Self {
+        match self {
+            Dir::North => Dir::South,
+            Dir::East => Dir::West,
+            Dir::South => Dir::North,
+            Dir::West => Dir::East,
+        }
     }
 
     /// The cell offset of one step in this direction.
@@ -374,6 +446,57 @@ impl Rng {
     }
 }
 
+/// Seals any pocket of floor the rest of the arena cannot reach.
+///
+/// Scattered blocks can wall a region off completely, and an agent inside one is not just stuck: it
+/// is *unreachable*, so neither side can win and the round never ends. A hang, not a stalemate: the
+/// simulation is fine, the win condition is unsatisfiable. Turning the pocket into solid rock is
+/// the honest fix - a pocket is not floor the fight can use, so it should not be floor.
+///
+/// Flood-fill from the first free cell, one pass, in the arena's fixed neighbour order, so a seed
+/// still means exactly one arena.
+fn seal_pockets(arena: &mut Arena) {
+    let count = (arena.width() * arena.height()) as usize;
+
+    let Some(start) = (0..count).find(|index| {
+        let cell = (*index as i32 % arena.width(), *index as i32 / arena.width());
+        arena.is_free(cell.0, cell.1)
+    }) else {
+        return;
+    };
+
+    let mut reached = vec![false; count];
+    let mut queue = std::collections::VecDeque::new();
+
+    reached[start] = true;
+    queue.push_back((start as i32 % arena.width(), start as i32 / arena.width()));
+
+    while let Some(cell) = queue.pop_front() {
+        for next in arena.neighbours(cell) {
+            let Some(index) = arena.index(next.0, next.1) else { continue; };
+
+            if reached[index] {
+                continue;
+            }
+
+            reached[index] = true;
+            queue.push_back(next);
+        }
+    }
+
+    for index in 0..count {
+        if reached[index] {
+            continue;
+        }
+
+        let cell = (index as i32 % arena.width(), index as i32 / arena.width());
+
+        if arena.is_free(cell.0, cell.1) {
+            arena.set_wall(cell.0, cell.1);
+        }
+    }
+}
+
 /// Builds an arena with a solid border and `blocks` scattered clusters of cover.
 /// 
 /// Clusters rather than isolated cells: a single wall cell is something to step around, a block is
@@ -407,12 +530,86 @@ pub fn generate(width: i32, height: i32, blocks: usize, rng: &mut Rng) -> Arena 
         }
     }
 
+    // One free region, or the round has no win condition it can reach.
+    seal_pockets(&mut arena);
+
     arena
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+    /// The free cells that cannot be walked to from the first free cell.
+    fn unreachable(arena: &Arena) -> Vec<(i32, i32)> {
+        let count = (arena.width() * arena.height()) as usize;
+
+        let Some(start) = (0..count).find(|index| {
+            let cell = (*index as i32 % arena.width(), *index as i32 / arena.width());
+            arena.is_free(cell.0, cell.1)
+        }) else {
+            return Vec::new();
+        };
+
+        let mut reached = vec![false; count];
+        let mut queue = vec![(start as i32 % arena.width(), start as i32 / arena.width())];
+
+        reached[start] = true;
+
+        while let Some(cell) = queue.pop() {
+            for next in arena.neighbours(cell) {
+                let Some(index) = arena.index(next.0, next.1) else { continue; };
+
+                if reached[index] {
+                    continue;
+                }
+
+                reached[index] = true;
+                queue.push(next);
+            }
+        }
+
+        (0..count)
+            .filter(|index| {
+                let cell = (*index as i32 % arena.width(), *index as i32 / arena.width());
+                !reached[*index] && arena.is_free(cell.0, cell.1)
+            })
+            .map(|index| (index as i32 % arena.width(), index as i32 / arena.width()))
+            .collect()
+    }
+
+    #[test]
+    fn a_sealed_room_is_walled_off_rather_than_left_reachable() {
+        // An agent inside a pocket nobody can enter makes the round unwinnable, and an unwinnable
+        // round is an endless one. The fix is to stop arenas from having pockets.
+        let mut arena = Arena::new(9, 9);
+
+        for x in 2..=6 {
+            arena.set_wall(x, 2);
+            arena.set_wall(x, 6);
+        }
+
+        for y in 2..=6 {
+            arena.set_wall(2, y);
+            arena.set_wall(6, y);
+        }
+
+        assert_eq!(unreachable(&arena).len(), 9, "nine cells of room and no door");
+
+        seal_pockets(&mut arena);
+
+        assert!(unreachable(&arena).is_empty(), "the room should be rock now");
+    }
+
+    #[test]
+    fn no_generated_arena_has_a_sealed_room() {
+        for seed in 0..64u64 {
+            let mut rng = Rng::new(seed);
+            let arena = generate(54, 26, 38, &mut rng);
+
+            assert!(unreachable(&arena).is_empty(), "seed {seed} left a pocket");
+        }
+    }
+
 
     /// A cell reports one bit per walled side, not a single "is cover" boolean.
     #[test]
@@ -477,6 +674,51 @@ mod test {
         open.sort();
 
         assert_eq!(open, vec![(1, 2), (2, 1), (2, 3), (3, 2)]);
+    }
+
+    #[test]
+    fn a_priced_cell_is_walked_around() {
+        // The whole point of weighting the search: the shortest route and the cheapest route are no
+        // longer the same route, and the agent takes the cheap one.
+        let arena = Arena::new(21, 21);
+
+        let mut prices = vec![0u32; (arena.width() * arena.height()) as usize];
+
+        // A curtain of expensive ground across the direct line, with the ends left cheap.
+        for y in 4..=16 {
+            prices[(y * arena.width() + 10) as usize] = 20;
+        }
+
+        let straight = arena.path((2, 10), (18, 10), &[]).unwrap();
+        let avoiding = arena.route((2, 10), (18, 10), &[], &prices).unwrap();
+
+        assert_eq!(straight.len(), 16, "the unweighted route is a straight line");
+        assert!(straight.contains(&(10, 10)), "and it crosses the curtain");
+
+        assert!(
+            !avoiding.iter().any(|cell| prices[(cell.1 * arena.width() + cell.0) as usize] > 0),
+            "the priced route still crossed the curtain: {avoiding:?}"
+        );
+
+        assert!(avoiding.len() > straight.len(), "a detour has to be longer in steps");
+    }
+
+    #[test]
+    fn a_cheap_detour_is_not_worth_taking() {
+        // Prices must not turn every route into a scenic tour: with the curtain this cheap, walking
+        // through it beats walking around it and the straight line has to win.
+        let arena = Arena::new(21, 21);
+
+        let mut prices = vec![0u32; (arena.width() * arena.height()) as usize];
+
+        for y in 4..=16 {
+            prices[(y * arena.width() + 10) as usize] = 1;
+        }
+
+        let route = arena.route((2, 10), (18, 10), &[], &prices).unwrap();
+
+        assert_eq!(route.len(), 16);
+        assert!(route.contains(&(10, 10)));
     }
 
     #[test]

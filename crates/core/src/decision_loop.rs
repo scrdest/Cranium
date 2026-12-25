@@ -22,13 +22,14 @@ use crate::lods::{AILevelOfDetail};
 use crate::pawn::Pawn;
 use crate::smart_object::ActionSetStore;
 use crate::traces::DecisionTraces;
-use crate::types::{self, ActionContextRef, ActionScore, ActionTemplateRef};
+use crate::types::{self, ActionContextRef, ActionScore, ActionTemplateRef, MessageOrderKey};
 
 
 /// Runtime configuration for how the Decision Engine behaves.
 #[derive(Resource, Debug, Clone)]
 pub struct DecisionEngineConfig {
     write_picked_message: bool,
+
     emit_picked_event: bool,
 
     /// Maximum number of decision requests to score per tick.
@@ -46,6 +47,14 @@ pub struct DecisionEngineConfig {
     /// could not hold anything at all. Once full, the *oldest* requests are the ones evicted, so a
     /// generous value lets a spiky workload catch up instead of shedding work.
     max_deferred_requests: usize,
+
+    /// Maximum number of *threads* the decision loop may use, if parallelism is enabled.
+    /// 
+    /// If the `parallelism` feature is not enabled, this effectively becomes locked to Some(1) 
+    /// regardless of what the value here is. Otherwise, `None` auto-scales to your CPU count 
+    /// and `Some(x)` limits the thread bool to at most `x` threads. Broadly, higher is faster, 
+    /// and `Some(1)` can be used to ensure deterministic order of outputs at the cost of throughput.
+    max_decisions_tasks: Option<usize>,
 }
 
 /// The deferred queue defaults to holding 4096 requests.
@@ -58,6 +67,7 @@ impl Default for DecisionEngineConfig {
             emit_picked_event: true,
             max_decisions_per_tick: None,
             max_deferred_requests: DEFAULT_MAX_DEFERRED_REQUESTS,
+            max_decisions_tasks: None,
         }
     }
 }
@@ -100,6 +110,10 @@ impl DecisionEngineConfig {
     pub fn set_deferred_capacity(&mut self, capacity: usize) -> &mut Self {
         self.max_deferred_requests = capacity;
         self
+    }
+
+    pub fn get_max_decision_tasks(&self) -> Option<usize> {
+        self.max_decisions_tasks.map(|v| v.max(1))
     }
 }
 
@@ -210,6 +224,7 @@ pub fn decision_engine(
     context_fetcher_system_map: Res<ContextFetcherKeyToSystemMap>,
     consideration_system_map: Res<ConsiderationKeyToSystemMap>,
     decision_engine_config: Res<DecisionEngineConfig>,
+    clock: Res<crate::clock::CraniumClock>,
     entity_checker: Query<Entity, With<AIController>>,
     lod_query: Query<Option<&AILevelOfDetail>>,
     pawn_query: Query<Option<&Pawn>>,
@@ -227,14 +242,32 @@ pub fn decision_engine(
 
             let request_pool: Vec<&AiDecisionRequestedMessage> = request_queue.batch.iter().collect();
             
+            let max_tasks = if cfg!(feature = "parallelism") {
+                // If the parallelism feature is enabled, this evaluation can be concurrent.
+                // 
+                // The cost of enabling this is nondeterminism (or extra work to ensure determinism):
+                // we cannot know which worker thread gets which job, and which job finishes first. 
+                // 
+                // So, two runs on the same RNG seed might wind up different just because the hardware 
+                // happened to evaluate things in a slightly different order between the two runs.
+                // 
+                // This is quite nasty if you want reproducible tests or P2P multiplayer, so you need 
+                // to explicitly opt-in to confirm you know and accept the risk to get 
+                decision_engine_config.get_max_decision_tasks()
+            } else {
+                // Locked to single thread - slower, but deterministic.
+                Some(1)
+            };
+
             request_pool.par_splat_map(
-                thread_pool, 
-                None, 
-                |_idx, rq_chunk| {
+                thread_pool,
+                max_tasks,
+                |idx, rq_chunk| {
                     for request in rq_chunk.iter() {
                         parallel_commands.command_scope(|mut commands| {
                             run_decision_for_request(
                                 request,
+                                (clock.tick(), idx), 
                                 world_ref,
                                 &actionset_store,
                                 &context_fetcher_system_map,
@@ -259,10 +292,11 @@ pub fn decision_engine(
             bevy::log::debug!("decision_engine: ComputeTaskPool unavailable, using sequential path...");
             
             parallel_commands.command_scope(|mut commands| {
-                for request in request_queue.batch.iter() {
+                for (idx, request) in request_queue.batch.iter().enumerate() {
                     // Factored out the per-request logic to a separate function:
                     run_decision_for_request(
                         request,
+                        (clock.tick(), idx), 
                         world_ref,
                         &actionset_store,
                         &context_fetcher_system_map,
@@ -285,8 +319,9 @@ pub fn decision_engine(
 /// This is the actual logic the Decision Engine runs for each request, factored out 
 /// to keep the thing from becoming too much of a behemoth. This is NOT a proper System, 
 /// this is a plain old function that is called by a System.
-fn run_decision_for_request(    
+fn run_decision_for_request(
     event: &AiDecisionRequestedMessage,
+    message_order_key: MessageOrderKey, 
     world_ref: &World, 
     actionset_store: &Res<ActionSetStore>,
     context_fetcher_system_map: &Res<ContextFetcherKeyToSystemMap>,
@@ -322,6 +357,7 @@ fn run_decision_for_request(
                 entity: Some(event.entity),
                 request_key: event.request_key,
                 comment: Some("decision_engine: Target is not an AI!\0"),
+                message_order_key: message_order_key,
             }
         );
         return;
@@ -345,6 +381,7 @@ fn run_decision_for_request(
                 entity: Some(event.entity),
                 request_key: event.request_key,
                 comment: Some("decision_engine: Target LOD is below the processing threshold.\0"),
+                message_order_key: message_order_key,
             }
         );
         return;
@@ -370,6 +407,7 @@ fn run_decision_for_request(
                 entity: Some(event.entity),
                 request_key: event.request_key.clone(),
                 comment: Some("decision_engine: Target has no SmartObjects available.\0"),
+                message_order_key: message_order_key,
             });
             return;
         }
@@ -970,6 +1008,7 @@ fn run_decision_for_request(
             entity: Some(event.entity),
             request_key: event.request_key.clone(),
             comment: Some("decision_engine: Decision Engine run aborted due to a serious error!\0"),
+            message_order_key: message_order_key,
         });
         return;
     }
@@ -985,6 +1024,7 @@ fn run_decision_for_request(
                 entity: Some(event.entity),
                 request_key: event.request_key.clone(),
                 comment: Some("No suitable Actions found!\0"),
+                message_order_key: message_order_key, 
             });
         }
         Some(best_tuple) => {
@@ -1030,6 +1070,7 @@ fn run_decision_for_request(
             if decision_engine_config.emit_picked_event {
                 let pick_evt = AiActionPickedEvent {
                     entity: audience.entity(),
+                    message_order_key: message_order_key, 
                     payload: payload.clone(),
                 };
 
@@ -1039,6 +1080,7 @@ fn run_decision_for_request(
             if decision_engine_config.write_picked_message {
                 let pick_msg = AiActionPickedMessage {
                     entity: audience.entity(),
+                    message_order_key: message_order_key, 
                     payload: payload.clone(),
                 };
 

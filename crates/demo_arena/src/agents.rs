@@ -202,6 +202,20 @@ impl Personality {
     }
 }
 
+/// An agent's identity for the length of a round, minted from the roster.
+///
+/// `Entity` is not an identity the rules may read. Its index comes off a free list, so the same
+/// agent in the same round can be `Entity(463)` in one run and `Entity(462)` in the next - the
+/// numbering depends on how many entities the *previous* rounds churned through. Anything that
+/// breaks a tie or fixes an order by entity index therefore orders the two runs differently, and
+/// the simulation drifts for reasons that have nothing to do with the game.
+///
+/// A `Slot` is minted from the roster instead: same seed, same roster, same slots, in every run.
+/// It is the third identity in the stack, next to the host's and Cranium's, and it is the only one
+/// the demo's rules are allowed to sort by.
+#[derive(Component, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Reflect)]
+pub struct Slot(pub u8);
+
 /// The roster a run starts from: which team, and how many agents it gets.
 pub struct TeamSetup {
     pub team: u8,
@@ -210,21 +224,41 @@ pub struct TeamSetup {
 
 /// Spawns the roster and returns the cells it used.
 /// 
-/// Placement is rejection sampling with a separation rule: two agents on neighbouring cells would
-/// be in contact before the first decision is even made, which makes for a dull demo.
+/// Placement is by sector, not by rejection sampling across the whole arena: each team gets a home
+/// sector, its members spawn in it or next to it, and the two homes are kept at least two sectors
+/// apart so the squads start out of sight of each other. Spawning everyone anywhere - which is what
+/// this used to do - put the two teams in contact on tick one often enough that "time to first
+/// contact" was a constant and the rounds opened with a shot at t2.
 pub fn spawn_teams(
     commands: &mut Commands,
     setup: &[TeamSetup],
     arena: &Arena,
     rng: &mut Rng,
+    menus: &crate::brain::TeamActions,
 ) -> Vec<(i32, i32)> {
     let mut taken: Vec<(i32, i32)> = Vec::new();
 
-    for entry in setup {
+    // Slots are handed out in roster order and never reused within a round: agent 0 is the first
+    // name on the first team, in every run of that seed.
+    let mut next_slot: u8 = 0;
+
+    // Home sectors, drawn once for the whole roster: a team's agents all place against the same
+    // sector, which is what makes them start as a squad rather than as six samples of the map.
+    let homes = choose_homes(rng, setup.len());
+
+    // One agent per team starts on point, named before the round begins rather than elected on the
+    // first tick. Left unelected, all six agents pick ClaimPoint on the same decision and five of
+    // them spend a pick learning they lost the race - a visible stutter at the start of every round.
+    // The Action still exists for what happens next: when this one dies, somebody has to take over.
+    let mut point_man_placed: Vec<u8> = Vec::new();
+
+    for (index, entry) in setup.iter().enumerate() {
+        let home = homes[index];
+
         for _ in 0..entry.agents {
-            let cell = match find_free_cell(arena, rng, &taken) {
+            let cell = match place_agent(arena, rng, &taken, home) {
                 Some(cell) => cell,
-                // A full arena is not an error worth failing on: stop adding agents.
+                // A crowded corner is not an error worth failing on: stop adding agents.
                 None => return taken,
             };
 
@@ -234,8 +268,22 @@ pub fn spawn_teams(
             // start looking at each other rather than at the back wall.
             let facing = Facing(Dir::toward(cell, (arena.width() / 2, arena.height() / 2)));
 
-            commands.spawn((
+            let slot = Slot(next_slot);
+
+            next_slot += 1;
+
+            let mut spawned = commands.spawn((
                 Agent,
+                slot,
+                // Expired from the start: an agent with nothing to watch turns with its step,
+                // which is the ordinary rule. Attaching the component up front rather than
+                // inserting it when an Action asks avoids both a deferred command and the
+                // archetype churn of adding and removing it all round.
+                crate::brain::LookAt { cell: (0, 0), until: 0 },
+                // Zeroed at spawn rather than inserted on first sighting: the count is what makes
+                // "this agent just learned something" visible as a change, and an agent that
+                // starts without the component would report a change on its first tick.
+                crate::brain::KnownEnemies(0),
                 Team(entry.team),
                 Position::at(cell),
                 facing,
@@ -247,48 +295,360 @@ pub fn spawn_teams(
                 // The controller is what makes this an AI: Cranium looks for it when a decision
                 // is requested, and everything else on the entity is the body it acts through.
                 AIController::default(),
+                // The pawn's own menu. The intrinsic Actions come from here - from the thing
+                // that is doing the fighting - and the world's SmartObjects add to it. Which
+                // key a team gets is a resource, so reds and blues can be run on different
+                // menus in the same round.
+                crate::brain::pawn_menu(&menus.teams[entry.team as usize % 2]),
+                // Hysteresis lives in core, but the buffer is the host's to write: core never
+                // touches it, so an AI with no host wiring simply has no hysteresis.
+                cranium_core::hysteresis::ActionHistory::new(),
             ));
+
+            if !point_man_placed.contains(&entry.team) {
+                point_man_placed.push(entry.team);
+                spawned.insert(crate::brain::PointMan);
+            }
+
         }
     }
 
     taken
 }
 
-/// Looks for a free cell that is not already occupied and not adjacent to an occupied one.
-/// 
-/// Gives up after a bounded number of tries rather than looping forever on a crowded arena; the
-/// caller treats that as "the roster is as done as it is going to get".
-fn find_free_cell(arena: &Arena, rng: &mut Rng, taken: &[(i32, i32)]) -> Option<(i32, i32)> {
-    const ATTEMPTS: usize = 256;
-    const SEPARATION: i32 = 4;
+/// How the arena is sliced for spawn placement: three columns, two rows.
+///
+/// Six sectors for six agents, which is the point: a sector is big enough to hold a squad and far
+/// enough from its neighbour that two teams in non-adjacent sectors cannot see each other on tick
+/// zero. The map is ~40x30, so a sector is ~13x15 cells against a 12-cell view cone - at that size
+/// a sector is not a spawn hint, it is real separation.
+pub const SECTOR_COLUMNS: i32 = 3;
+pub const SECTOR_ROWS: i32 = 2;
 
-    let mut fallback = None;
+/// One block of the spawn grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sector {
+    pub column: i32,
+    pub row: i32,
+}
 
-    for _ in 0..ATTEMPTS {
-        let x = 1 + rng.below((arena.width() - 2).max(1) as u64) as i32;
-        let y = 1 + rng.below((arena.height() - 2).max(1) as u64) as i32;
+impl Sector {
+    /// Chebyshev distance to another sector, in sector units.
+    pub fn distance(self, other: Sector) -> i32 {
+        (self.column - other.column).abs().max((self.row - other.row).abs())
+    }
+}
 
-        if !arena.is_free(x, y) {
-            continue;
-        }
+/// Which sector a cell belongs to.
+///
+/// Pure and dimension-taking rather than `&Arena`, so the mapping can be tested at the edges of a
+/// map that is not on screen: an off-by-one here puts half a squad in the wrong bucket.
+pub(crate) fn sector_of(cell: (i32, i32), width: i32, height: i32) -> Sector {
+    let column = (cell.0.max(0) * SECTOR_COLUMNS / width.max(1)).min(SECTOR_COLUMNS - 1);
+    let row = (cell.1.max(0) * SECTOR_ROWS / height.max(1)).min(SECTOR_ROWS - 1);
 
-        let crowded = taken.iter().any(|cell| Arena::distance(*cell, (x, y)) < SEPARATION);
+    Sector { column, row }
+}
 
-        if !crowded {
-            return Some((x, y));
-        }
+/// Every sector of the grid.
+pub(crate) fn sectors() -> Vec<Sector> {
+    let mut all = Vec::new();
 
-        if fallback.is_none() {
-            fallback = Some((x, y));
+    for row in 0..SECTOR_ROWS {
+        for column in 0..SECTOR_COLUMNS {
+            all.push(Sector { column, row });
         }
     }
 
-    fallback
+    all
+}
+
+/// Picks a home sector per team, as far apart as the grid allows.
+///
+/// Two teams want a sector distance of at least two: adjacent sectors share an edge or a corner,
+/// and a squad spawned across a corner is in contact before the first decision is made.
+///
+/// Enumerated rather than drawn team by team. The first version picked a sector for team 0 and
+/// then searched for a second far enough away - which fails whenever team 0 draws the middle
+/// column, because on a 3x2 grid *no* sector is two away from column 1. It then fell back to
+/// "merely distinct", so a quarter of rounds started with the squads side by side. Choosing from
+/// whole sets that already satisfy the constraint removes that failure mode entirely.
+pub fn choose_homes(rng: &mut Rng, teams: usize) -> Vec<Sector> {
+    let all = sectors();
+
+    let mut sets: Vec<Vec<Sector>> = Vec::new();
+    collect_sets(&all, teams, 0, &mut Vec::new(), &mut sets, 2);
+
+    // A grid too small for the strict rule gets distinct sectors: worse, but a spawn point that
+    // exists beats a squad that does not.
+    if sets.is_empty() {
+        collect_sets(&all, teams, 0, &mut Vec::new(), &mut sets, 1);
+    }
+
+    if sets.is_empty() {
+        // More teams than sectors: they double up rather than going unspawned.
+        return (0..teams).map(|team| all[team % all.len()]).collect();
+    }
+
+    let mut homes = sets[rng.below(sets.len() as u64) as usize].clone();
+
+    // Shuffle, so the corner that is "team 0's" is not always the same corner.
+    for index in (1..homes.len()).rev() {
+        let other = rng.below(index as u64 + 1) as usize;
+
+        homes.swap(index, other);
+    }
+
+    homes
+}
+
+/// Collects every set of `teams` distinct sectors at least `minimum` apart, pairwise.
+fn collect_sets(
+    all: &[Sector],
+    teams: usize,
+    from: usize,
+    current: &mut Vec<Sector>,
+    sets: &mut Vec<Vec<Sector>>,
+    minimum: i32,
+) {
+    if current.len() == teams {
+        sets.push(current.clone());
+
+        return;
+    }
+
+    // Not enough sectors left to finish the set.
+    if all.len() - from < teams - current.len() {
+        return;
+    }
+
+    for index in from..all.len() {
+        let candidate = all[index];
+
+        if current.iter().any(|home| home.distance(candidate) < minimum) {
+            continue;
+        }
+
+        current.push(candidate);
+        collect_sets(all, teams, index + 1, current, sets, minimum);
+        current.pop();
+    }
+}
+
+/// The sectors a team may spawn in, best first: its own, then the neighbours.
+///
+/// "Same or adjacent" is the requirement - a squad is a squad because its members start near each
+/// other - and the order is what makes it a preference rather than a rule, so one crowded sector
+/// cannot strand an agent on its own.
+pub fn spawn_sectors(home: Sector) -> Vec<Sector> {
+    let mut ordered = vec![home];
+
+    for row in (home.row - 1)..=(home.row + 1) {
+        for column in (home.column - 1)..=(home.column + 1) {
+            if !(0..SECTOR_ROWS).contains(&row) || !(0..SECTOR_COLUMNS).contains(&column) {
+                continue;
+            }
+
+            let sector = Sector { column, row };
+
+            if sector != home && sector.distance(home) <= 1 {
+                ordered.push(sector);
+            }
+        }
+    }
+
+    ordered
+}
+
+/// The free interior cells of one sector.
+pub(crate) fn sector_cells(arena: &Arena, sector: Sector) -> Vec<(i32, i32)> {
+    let mut cells = Vec::new();
+
+    for y in 1..(arena.height() - 1) {
+        for x in 1..(arena.width() - 1) {
+            if !arena.is_free(x, y) {
+                continue;
+            }
+
+            if sector_of((x, y), arena.width(), arena.height()) == sector {
+                cells.push((x, y));
+            }
+        }
+    }
+
+    cells
+}
+
+/// Picks a free cell from `cells` at least `separation` from every taken cell.
+///
+/// Strict: a crowded candidate is not returned, so the caller decides whether to relax the
+/// separation, look in another sector, or give up. The earlier version returned a crowded fallback
+/// from inside the loop, which quietly turned "spawn them apart" into "spawn them anywhere" the
+/// moment a sector filled up.
+fn find_free_cell(
+    rng: &mut Rng,
+    taken: &[(i32, i32)],
+    cells: &[(i32, i32)],
+    separation: i32,
+) -> Option<(i32, i32)> {
+    const ATTEMPTS: usize = 256;
+
+    if cells.is_empty() {
+        return None;
+    }
+
+    for _ in 0..ATTEMPTS {
+        let cell = cells[rng.below(cells.len() as u64) as usize];
+
+        if taken.iter().all(|other| Arena::distance(*other, cell) >= separation) {
+            return Some(cell);
+        }
+    }
+
+    None
+}
+
+/// Picks a cell for one agent: its team's sector first, then the neighbours, then nothing.
+///
+/// The three passes are the preference order written as code - spaced out in the home sector,
+/// then spaced out in a neighbouring sector, then merely not on top of someone. Returning `None`
+/// means the squad is short a man rather than the arena being short of a spawn.
+pub fn place_agent(arena: &Arena, rng: &mut Rng, taken: &[(i32, i32)], home: Sector) -> Option<(i32, i32)> {
+    const SEPARATION: i32 = 4;
+
+    let groups: Vec<Vec<(i32, i32)>> = spawn_sectors(home)
+        .into_iter()
+        .map(|sector| sector_cells(arena, sector))
+        .collect();
+
+    for separation in [SEPARATION, 1] {
+        for group in groups.iter() {
+            if let Some(cell) = find_free_cell(rng, taken, group, separation) {
+                return Some(cell);
+            }
+        }
+    }
+
+    None
 }
 
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn corners_of_the_map_land_in_the_corner_sectors() {
+        // A 40x30 map: columns are 0..13, 13..26, 26..40 and rows are 0..15, 15..30.
+        assert_eq!(sector_of((0, 0), 40, 30), Sector { column: 0, row: 0 });
+        assert_eq!(sector_of((39, 29), 40, 30), Sector { column: 2, row: 1 });
+        assert_eq!(sector_of((12, 14), 40, 30), Sector { column: 0, row: 0 });
+        // 40/3 is not a whole number, so column 1 starts at x=14 rather than x=13.
+        assert_eq!(sector_of((13, 14), 40, 30), Sector { column: 0, row: 0 });
+        assert_eq!(sector_of((14, 15), 40, 30), Sector { column: 1, row: 1 });
+    }
+
+    #[test]
+    fn every_cell_of_the_map_lands_in_some_sector() {
+        // The mapping has to partition the map: a cell that maps outside the grid would be a
+        // spawn point nobody can place against.
+        for y in 0..30 {
+            for x in 0..40 {
+                let sector = sector_of((x, y), 40, 30);
+
+                assert!((0..SECTOR_COLUMNS).contains(&sector.column));
+                assert!((0..SECTOR_ROWS).contains(&sector.row));
+            }
+        }
+    }
+
+    #[test]
+    fn the_squads_start_out_of_sight_of_each_other() {
+        // The spawn layout and the view cone are one decision, split across two files: homes are at
+        // least two sectors apart, and that has to mean *further than the cone reaches* or the
+        // squads open every round in contact with each other. Widening the cone without widening
+        // the map is exactly how that guarantee gets broken silently.
+        let width = crate::ARENA_WIDTH;
+        let column = width / SECTOR_COLUMNS;
+
+        let nearest = (2 * column) - (column - 1);
+
+        assert!(
+            nearest > crate::vision::RANGE,
+            "sectors are {column} cells wide, so opposing homes are {nearest} cells apart - inside a {}-cell cone",
+            crate::vision::RANGE
+        );
+    }
+
+    #[test]
+    fn the_two_teams_never_get_adjacent_sectors() {
+        // Adjacent sectors share an edge or a corner, which is how two squads end up in contact
+        // on tick one. Every seed has to keep them apart, not just the lucky ones.
+        for seed in 0..256 {
+            let mut rng = Rng::new(seed + 1);
+            let homes = choose_homes(&mut rng, 2);
+
+            assert_eq!(homes.len(), 2);
+            assert!(homes[0].distance(homes[1]) >= 2, "seed {seed} put homes at {:?}", homes);
+        }
+    }
+
+    #[test]
+    fn a_team_may_spawn_beside_its_home_and_nowhere_else() {
+        let home = Sector { column: 1, row: 0 };
+        let sectors = spawn_sectors(home);
+
+        assert_eq!(sectors[0], home);
+
+        for sector in sectors.iter() {
+            assert!(sector.distance(home) <= 1);
+        }
+
+        // Its own sector plus all four neighbours that exist on a 3x2 grid - five neighbours
+        // would mean it had wandered out of the "same or adjacent" rule.
+        assert_eq!(sectors.len(), 6);
+
+        let mut unique = sectors.clone();
+        unique.sort_by_key(|sector| (sector.column, sector.row));
+        unique.dedup();
+
+        assert_eq!(unique.len(), sectors.len());
+    }
+
+    #[test]
+    fn a_squad_lands_in_its_own_sector_when_there_is_room() {
+        // The happy path: a mostly clear arena, three agents, all of them in the home sector -
+        // not merely somewhere legal.
+        let mut rng = Rng::new(7);
+        let arena = crate::grid::generate(40, 30, 6, &mut Rng::new(11));
+        let home = Sector { column: 0, row: 0 };
+
+        let mut taken = Vec::new();
+
+        for _ in 0..3 {
+            let cell = place_agent(&arena, &mut rng, &taken, home).expect("room to spawn");
+
+            assert_eq!(sector_of(cell, 40, 30), home);
+
+            taken.push(cell);
+        }
+    }
+
+    #[test]
+    fn teammates_are_spawned_apart_from_each_other() {
+        let mut rng = Rng::new(3);
+        let arena = crate::grid::generate(40, 30, 6, &mut Rng::new(5));
+        let home = Sector { column: 2, row: 1 };
+
+        let mut taken = Vec::new();
+
+        for _ in 0..3 {
+            let cell = place_agent(&arena, &mut rng, &taken, home).expect("room to spawn");
+
+            assert!(taken.iter().all(|other| Arena::distance(*other, cell) >= 4));
+
+            taken.push(cell);
+        }
+    }
 
     #[test]
     fn a_shot_from_a_walker_is_wider_than_from_a_sentry() {

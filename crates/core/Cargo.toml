@@ -26,6 +26,10 @@ bevy = { version = "0.20.1", default-features = false, features = [
 [features]
 default = ["std", "reflectmap_persistence"]
 
+# Allows Cranium to parallelize decisions across multiple CPU threads for extra bandwidth, 
+# at the cost of having to deal with potential nondeterminism in the output ordering.
+parallelism = []
+
 # Provides a way to load ActionSets as Assets from the filesystem.
 actionset_loader = [
     "dep:serde", 

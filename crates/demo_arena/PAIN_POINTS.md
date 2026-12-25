@@ -205,6 +205,77 @@ validation spam tells you.
 
 **Fix.** Use the documented names: `Linear`, `AntiLinear`, `Square`, `AntiSquare`, `Triangle`, `AntiTriangle`, `QuadGauss`, `AntiQuadGauss`, `ExponentialIn`, `AntiExponentialIn`, `ConstZero`, `ConstHalf`, `ConstMax`, `AtLeast`, `LessThan`, `Equals`, `NotEquals`. A data-driven ActionSet should fail at load time for an unresolvable key: the failure mode is an Action that quietly does not exist, and no host checks for that.
 
+## Picks arrive out of order, and nothing says so
+
+**Symptom.** Two runs of the same seed and the same arena produced the same first few shots and then
+diverged, with the diverging events being the *same* events in a different order. Once the sim was
+moved to `FixedUpdate` the divergence still happened, at a tick where the same agent had picked
+`Shoot` in one run and `Reinforce` in the other.
+
+**Cause.** `decision_engine` scores a tick's request batch with `par_splat_map` and writes
+`AiActionPickedMessage` from inside the parallel chunks. The picks in a tick are therefore
+unordered: correct, since each request is scored independently, but the *arrival order* depends on
+which chunk finished first. A host that records history in arrival order - the natural thing to do,
+and what the hysteresis API invites - gets a different history in every run, and hysteresis is
+driven by that history. Logging `AiActionPickedMessage` order was what showed it: identical picks,
+swapped order, same tick.
+
+**Fix.** The host sorts each tick's picks by entity before recording them. Cranium could also say so
+in the docs for `AiActionPickedMessage` - "order within a tick is not guaranteed" - because the
+failure is silent, and it only shows up as "the same seed plays differently on Tuesday".
+
+This turned out to be half the story: sorting the record is not enough, because the handlers have
+already run in arrival order by the time a host gets to sort anything. See the next section.
+
+## A seed is not reproducible while decision scoring is parallel, and the host cannot fix it
+
+**Symptom.** The same binary, the same seed, the same arena, run twice: round 0 finished in 930
+ticks in one process and 2172 in the next. Both runs agreed exactly up to `contact t438 shot t439`
+and then diverged - same opening, different fight. Every measurement taken across runs was
+therefore comparing two samples of a random variable, which is exactly what a demo exists to
+measure and exactly what it cannot measure in that state.
+
+**Cause.** `decision_engine` scores a tick's batch with
+`par_splat_map(thread_pool, None, ...)`. `None` lets rayon cut the batch by whatever the worker
+count happens to be, and each request runs `run_decision_for_request` inside its own
+`command_scope`. Those scopes are applied in worker-finish order, so when two agents both write an
+intent on the same tick, *which intent the world sees first* is scheduling, not rules. Sorting the
+emitted messages cannot help: by then the handlers have run.
+
+**Fix.** Pin the pool to one task - `par_splat_map(thread_pool, Some(1), ...)`. Verified by
+running the same seed twice and diffing: byte-identical round lines, including the pick mix.
+
+That is a bandage, not a design. The right shape is for parallelism to be **opt-in**, because a
+host that wants to reproduce a fight and a host that wants to run a thousand agents per tick are
+after different things, and only one of them can have `None` here:
+
+1. **Bottleneck.** `Some(1)` behind a feature flag or a `DecisionEngineConfig` field, so the fast
+   path and the reproducible path are both one line away. Cheap, honest, and enough for any demo.
+2. **Provide the key.** Enumerate the request batch and pass the request's index into
+   `run_decision_for_request`, carrying it through to whatever it writes. A stable index is a
+   natural sort key for downstream consumers, and it makes "the same seed plays differently" a
+   thing a host can debug instead of a thing it has to work around.
+
+The throughput argument for the parallel path is real but narrow: six agents do not need it, six
+hundred do. Defaulting a library to the non-reproducible option makes every user of it discover
+the problem the way this demo did - by measuring something for a week and finding the noise floor
+was the library.
+
+## An archetype transition reorders queries, so presentation must not move entities
+
+**Symptom.** Agents were asked for decisions in a different order in different runs, for no visible
+reason: same seed, same spawn order, same tick.
+
+**Cause.** `render::attach_agent_sprites` inserted `(Sprite, Transform)` onto the agents themselves
+from `Update`. Each insertion moves the entity to a new archetype, and query iteration follows
+table and archetype order - so a presentation system running on the frame clock was silently
+reordering the simulation's queries, differently on every run.
+
+**Fix.** Move the insertion onto the tick clock (it is now in `FixedUpdate`, in the observation
+phase). More generally: a system that adds or removes components on simulation entities is a
+simulation system, whatever it is for. Spawning a child entity instead of mutating the agent would
+be the version that cannot go wrong.
+
 ## Personality is per-host, and every host writes it again
 
 **Symptom.** Every agent behaved identically in identical situations; the squad never split into a bold one and a careful one.
@@ -215,7 +286,7 @@ validation spam tells you.
 
 ## Discoverability is the recurring theme
 
-Fifteen of the entries above are the same complaint in different clothes: the type is public but the
+Seventeen of the entries above are the same complaint in different clothes: the type is public but the
 path is not the obvious one; the method exists but the trait is not imported; the plugin exists but
 is not the one you added; the resource is missing but unnamed. None of these is a design flaw in the
 AI - they are documentation and packaging flaws, and each one cost time during the demo build.

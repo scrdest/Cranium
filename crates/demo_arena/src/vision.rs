@@ -24,7 +24,13 @@ use crate::grid::{Arena, Dir};
 ///
 /// Further than a weapon reaches, on purpose: seeing a target you cannot shoot is what makes
 /// advancing worth a decision rather than a reflex.
-pub const RANGE: i32 = 12;
+///
+/// Sixteen cells on a fifty-four cell map is about a third of the width - long enough that a squad
+/// sees an enemy before the enemy is on top of it, which is the difference between a fight and an
+/// ambush. The value is tied to the spawn separation (see `agents::SECTOR_COLUMNS`): opposing
+/// squads start two sectors apart, and a cone that reaches across that gap would put them in
+/// contact on tick one, which is what the whole spawn layout exists to prevent.
+pub const RANGE: i32 = 16;
 
 /// Half the opening of the cone, in radians.
 ///
@@ -67,6 +73,22 @@ pub fn forward(facing: Dir) -> Vec2 {
 /// Deliberately cheap: a handful of rays, marched in half-cell steps. This runs four times per
 /// idle agent, not per pixel, and the answer only has to be good enough to rank four headings.
 pub fn openness(arena: &Arena, cell: (i32, i32), facing: Dir) -> f32 {
+    openness_avoiding(arena, cell, facing, &[])
+}
+
+/// [`openness`] with cells that stop a view as abruptly as a wall does.
+///
+/// A squad-mate standing in front of an agent cuts its cone off at his back exactly the way a
+/// pillar would, but he is not masonry: the map cannot know about him. The look reflex passes the
+/// friendly cells in here, which is what makes a heading whose cone runs into a friend's back
+/// score like the narrow view it actually is - and so stops the rear man of a pair from standing
+/// at his leader's shoulder aiming squarely between his shoulder blades.
+pub fn openness_avoiding(
+    arena: &Arena,
+    cell: (i32, i32),
+    facing: Dir,
+    blocked: &[(i32, i32)],
+) -> f32 {
     let base = angle(facing);
 
     let mut total = 0.;
@@ -83,7 +105,9 @@ pub fn openness(arena: &Arena, cell: (i32, i32), facing: Dir) -> f32 {
             // World `y` is up and grid `y` is down, so the ray runs backwards in grid space.
             let y = cell.1 as f32 - sin * distance;
 
-            if arena.is_wall(x.round() as i32, y.round() as i32) {
+            let at = (x.round() as i32, y.round() as i32);
+
+            if arena.is_wall(at.0, at.1) || blocked.contains(&at) {
                 break;
             }
 
@@ -165,6 +189,22 @@ pub fn visible_polygon(arena: &Arena, eye: (i32, i32), facing: Dir) -> Vec<Vec2>
 
 /// Whether `eye`, looking `facing`, can see `target`.
 pub fn sees(arena: &Arena, eye: (i32, i32), facing: Dir, target: (i32, i32)) -> bool {
+    sees_avoiding(arena, eye, facing, target, &[])
+}
+
+/// [`sees`] with cells that end the line of sight the way walls do.
+///
+/// Wired to the look reflex rather than to the senses: what an agent's eyes report is a fact
+/// about the map, but what it is *worth aiming at* has to account for the squad-mate standing in
+/// the way - a heading whose cone holds an enemy only through a friend's back is not a heading
+/// that can shoot him.
+pub fn sees_avoiding(
+    arena: &Arena,
+    eye: (i32, i32),
+    facing: Dir,
+    target: (i32, i32),
+    blocked: &[(i32, i32)],
+) -> bool {
     if eye == target {
         return true;
     }
@@ -192,7 +232,7 @@ pub fn sees(arena: &Arena, eye: (i32, i32), facing: Dir, target: (i32, i32)) -> 
     }
 
     // Narrow: something solid between the two cells ends it, whatever the angle said.
-    arena.has_line_of_sight(eye, target)
+    arena.line_of_sight(eye, target, blocked)
 }
 
 /// The standing point-in-polygon test: count the edges a ray rightwards from `point` crosses.

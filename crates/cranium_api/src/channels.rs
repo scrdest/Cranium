@@ -1037,6 +1037,7 @@ fn encode_context_for_ffi<I: HostIdType + cranium_ffi::HostIdRender>(
 /// not finding any valid Actions for the current state of the AI agent.
 pub(crate) fn decision_requested_msg_handler<I: HostIdType + 'static>(
     host_id_registry: Res<HostIdToEntityRegistry<I>>,
+    clock: Res<cranium_core::clock::CraniumClock>,
     so_query: Query<&SmartObjects, With<AIController>>, 
     mut in_messages: MessageReader<DecisionRequestedMsg<I>>,
     mut ai_requests: MessageWriter<AiDecisionRequestedMessage>,
@@ -1056,6 +1057,7 @@ pub(crate) fn decision_requested_msg_handler<I: HostIdType + 'static>(
             failure_messages.write(NoDecisionMessage {
                 entity: None,
                 request_key: Some(msg.request_key.clone()),
+                message_order_key: (clock.tick(), msg_id.id), 
                 comment: Some("Decision requested for an unrecognized/untracked Entity!\0")
             });
             None
@@ -1093,6 +1095,7 @@ pub(crate) fn decision_requested_msg_handler<I: HostIdType + 'static>(
                     failure_messages.write(NoDecisionMessage {
                         entity: Some(*local_entity),
                         request_key: Some(msg.request_key.clone()),
+                        message_order_key: (clock.tick(), msg_id.id), 
                         comment: Some("No SmartObjects available.\0")
                     });
                 }

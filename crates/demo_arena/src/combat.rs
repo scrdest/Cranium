@@ -50,14 +50,20 @@ const SPREAD_RADIANS: f32 = 0.05;
 
 /// How much wider the spread is at full move jitter, times the base above.
 ///
-/// 0.05 * (1 + 2.4) = 0.17 rad, which at ten cells is a miss by roughly a cell and a half: a
-/// moving agent hits sometimes, at close range, and an agent that moves and turns mostly does
-/// not. Tuned apart so one can be changed without the other.
-pub(crate) const SPREAD_PER_MOVE: f32 = 2.4;
+/// This is the running-and-gunning penalty, and it is the answer to the charge. The brawl
+/// telemetry says two thirds of knife-range deaths are the *killer's* approach - the side that
+/// runs in wins the close fight - so the cost of running in has to fall on the runner's aim.
+///
+/// 0.05 * (1 + 5) = 0.30 rad: at ten cells a running shot passes three cells off centre, against
+/// a hit radius of 0.45, so it lands about one time in six. Stopping for the quarter of a second
+/// the jitter takes to fade hands the shot back. Tuned apart from the turn term so one can be
+/// changed without the other.
+pub(crate) const SPREAD_PER_MOVE: f32 = 5.0;
 
-/// And at full turn jitter. Turning is cheaper than walking: an agent that pivots to face a
-/// target is settling, not dashing past it.
-pub(crate) const SPREAD_PER_TURN: f32 = 1.6;
+/// And at full turn jitter. Cheaper than walking: an agent that pivots to face a target is
+/// settling, not dashing past it - but a shot taken mid-pivot is still a worse shot than a
+/// settled one.
+pub(crate) const SPREAD_PER_TURN: f32 = 3.0;
 
 /// How close the deviated line has to pass to the target centre to count as a hit, in cells.
 const HIT_RADIUS: f32 = 0.45;
@@ -215,25 +221,53 @@ pub fn resolve_shots(
     arena: Res<Arena>,
     mut tracers: ResMut<Tracers>,
     mut chaos: ResMut<crate::brain::SearchChaos>,
-    mut shooters: Query<(Entity, &Position, &Team, &Facing, &Jitter, &mut Weapon, &ShootAt), With<Agent>>,
-    mut targets: Query<(Entity, &Position, &mut Health, &Team), With<Agent>>,
+    mut shooters: Query<(Entity, &Position, &Team, &Facing, &Jitter, &mut Weapon, &ShootAt, &crate::agents::Slot), With<Agent>>,
+    mut targets: Query<(Entity, &Position, &mut Health, &Team, &Facing, &crate::agents::Slot), With<Agent>>,
+    mut metrics: ResMut<crate::metrics::RoundMetrics>,
     mut perceived: MessageWriter<crate::senses::Perceived>,
+    clock: Res<cranium_core::clock::CraniumClock>,
+    epoch: Res<crate::RoundEpoch>,
 ) {
+    // Ticks since the round began, not since the application began: the first round waits for
+    // its ActionSet to load, which lands on whichever tick the frame loop reached. The offset
+    // would otherwise make two identical runs look different in the log.
+    let tick = clock.tick().saturating_sub(epoch.0);
     // Who is standing where, for friendly-fire checks. Snapshot first: the loop below borrows
     // `targets` mutably and cannot be asked for a second opinion mid-shot.
     let standing: Vec<(Entity, (i32, i32), u8, i32)> = targets
         .iter_mut()
-        .map(|(entity, position, health, team)| (entity, position.cell(), team.0, health.current))
+        .map(|(entity, position, health, team, _, _)| (entity, position.cell(), team.0, health.current))
         .collect();
 
-    for (shooter, here, team, facing, jitter, mut weapon, intent) in shooters.iter_mut() {
+    // Shots are resolved in entity order, not in query order. Query iteration follows archetype
+    // order, which is an implementation detail of how entities were allocated - and a shot that
+    // kills its target before that target gets to fire makes the outcome depend on who was asked
+    // first. Sorting by entity index makes it a property of the round instead.
+    let mut order: Vec<(u8, Entity)> = shooters
+        .iter()
+        .map(|(shooter, _, _, _, _, _, _, slot)| (slot.0, shooter))
+        .collect();
+
+    // By slot, never by entity index: the index is recycled from round to round, so it is not an
+    // identity, and a rule that orders by it produces a different fight each time.
+    order.sort();
+
+    for (_, shooter) in order {
+        let Ok((shooter, here, team, facing, jitter, mut weapon, intent, slot)) =
+            shooters.get_mut(shooter)
+        else {
+            continue;
+        };
+
         if let Some(mut target) = commands.if_alive(shooter) { target.remove::<ShootAt>(); }
 
         if !weapon.is_ready() {
             continue;
         }
 
-        let Ok((victim, there, mut health, _)) = targets.get_mut(intent.0) else {
+        let Ok((victim, there, mut health, victim_team, victim_facing, victim_slot)) =
+            targets.get_mut(intent.0)
+        else {
             continue;
         };
 
@@ -244,6 +278,49 @@ pub fn resolve_shots(
         }
 
         weapon.fire();
+
+        // Telemetry, taken before the shot is resolved: whether the victim could see this coming
+        // is a property of where everyone stood, not of whether the round landed. "Blind" is the
+        // cone question and "rear" is the arc question - an agent strafed from the side is
+        // ambushed neither way, and counting them apart is what keeps the two bugs separate.
+        let to_shooter = crate::grid::Dir::toward(there.cell(), here.cell());
+        let blind = !crate::vision::sees(&arena, there.cell(), victim_facing.0, here.cell());
+
+        // A look fault is only asked about at a kill, because it costs four raycasts: could the
+        // victim have seen the shooter from *any* heading? If yes, the blind shot was the victim
+        // facing the wrong way rather than the shooter being impossibly placed.
+        let look_fault = blind
+            && crate::grid::Dir::ALL
+                .iter()
+                .any(|other| crate::vision::sees(&arena, there.cell(), *other, here.cell()));
+
+        // How close the fight is: the nearest enemy to the victim, by Manhattan tiles. Read from a
+        // snapshot of who is standing where, which is already in hand for the friendly-fire test.
+        // The killer is in here like any other enemy, so a point-blank shot counts as point-blank.
+        let victim_cell = there.cell();
+
+        let nearest_enemy = standing
+            .iter()
+            .filter(|(other, _, other_team, hp)| *other != victim && *hp > 0 && *other_team != victim_team.0)
+            .map(|(_, cell, _, _)| (cell.0 - victim_cell.0).abs() + (cell.1 - victim_cell.1).abs())
+            .min()
+            .unwrap_or(i32::MAX);
+
+        // Who walked onto whom: over the last second, did the victim close on the killer more
+        // than the killer closed on the victim? Without this the brawl count cannot tell a charge
+        // from an ambush, and the two call for opposite fixes.
+        let closed_by_victim =
+            metrics.approach(victim_slot.0, slot.0, victim_cell, here.cell(), tick) > 0;
+
+        let shot_aim = crate::metrics::Aim {
+            arc: crate::metrics::arc_of(victim_facing.0, to_shooter),
+            blind,
+            look_fault,
+            nearest_enemy,
+            closed_by_victim,
+        };
+
+        metrics.shot(tick, slot.0, range, &shot_aim);
 
         // A shot is a direction, not a certainty: the aim deviates by up to SPREAD_RADIANS, so
         // a distant target is harder to hit than a close one exactly as it is in life.
@@ -280,6 +357,7 @@ pub fn resolve_shots(
                     target: shooter,
                     cell: origin,
                     sense: crate::senses::Sense::Hearing,
+                    friendly: false,
                 });
             }
         }
@@ -312,7 +390,7 @@ pub fn resolve_shots(
         }
 
         if let Some(friend) = friend_in_the_way {
-            if let Ok((_, friend_position, mut friend_health, _)) = targets.get_mut(friend) {
+            if let Ok((_, friend_position, mut friend_health, _, _, _)) = targets.get_mut(friend) {
                 friend_health.current -= weapon.damage;
 
                 tracers.shots.push((origin, friend_position.cell(), TRACER_SECONDS));
@@ -341,6 +419,7 @@ pub fn resolve_shots(
                     target: shooter,
                     cell: origin,
                     sense: crate::senses::Sense::NearMiss,
+                    friendly: false,
                 });
             }
 
@@ -350,13 +429,17 @@ pub fn resolve_shots(
             tracers.shots.push((origin, (overshoot, overshoot_y), TRACER_SECONDS));
 
             info!(
-                "shot: team {} {:?} -> {:?} missed by {:.2} cells ({} cells, {})",
-                team.0, origin, aim, miss, range, posture(jitter)
+                "shot: team {} {:?} -> {:?} missed by {:.2} cells ({} cells, {}) t{}",
+                team.0, origin, aim, miss, range, posture(jitter), tick
             );
             continue;
         }
 
         health.current -= weapon.damage;
+
+        // Counted here rather than in `remove_dead`: the last shooter to touch a target is the one
+        // that ended it, and how that shot was taken is known only at this moment.
+        metrics.hit(weapon.damage as f32, !health.is_alive(), &shot_aim);
 
         // Pain is a sense, and it is the only one that points backwards: an agent shot in the back
         // learns where the shot came from through this message, not through its eyes.
@@ -365,31 +448,35 @@ pub fn resolve_shots(
             target: shooter,
             cell: here.cell(),
             sense: crate::senses::Sense::Pain,
+            friendly: false,
         });
 
         tracers.shots.push((origin, landed, TRACER_SECONDS));
 
         info!(
-            "shot: team {} {:?} -> {:?} ({} hp left, {} cells, {})",
+            "shot: team {} {:?} -> {:?} ({} hp left, {} cells, {}) t{}",
             team.0,
             here.cell(),
             there.cell(),
             health.current.max(0),
             range,
-            posture(jitter)
+            posture(jitter),
+            tick
         );
     }
 }
 
 /// Lets everyone's aim settle while they stand still.
 ///
-/// Time-based rather than tick-based so the recovery rate does not change with the frame rate -
-/// a demo tuned at 60 Hz should not become a different demo at 30.
-pub fn settle_jitter(time: Res<Time>, mut agents: Query<&mut Jitter, With<Agent>>) {
-    let delta = time.delta_secs();
+/// One tick's worth of recovery, taken from the tick rate rather than from the frame delta. The
+/// system now runs inside the fixed timestep, so a frame delta would be the frame's - and a long
+/// frame would quietly settle four ticks' worth of aim in one go, which is neither what the frame
+/// rate should decide nor reproducible.
+pub fn settle_jitter(mut agents: Query<&mut Jitter, With<Agent>>) {
+    let per_tick = 1. / crate::hive::TICKS_PER_SECOND as f32;
 
     for mut jitter in agents.iter_mut() {
-        jitter.settle(delta);
+        jitter.settle(per_tick);
     }
 }
 
@@ -414,6 +501,7 @@ pub fn check_round_end(
     mut guard: ResMut<crate::RoundGuard>,
     agents: Query<(&Team, &Health), With<Agent>>,
     seed: Res<crate::Seed>,
+    mut metrics: ResMut<crate::metrics::RoundMetrics>,
 ) {
     if guard.ended {
         return;
@@ -441,11 +529,24 @@ pub fn check_round_end(
 
     guard.ended = true;
 
-    info!("round over: winner {winner:?}; restarting with a new seed");
+    info!("round over: winner {winner:?}; restarting with the next seed in the chain");
+
+    // One line per round, everything the round is measured on. Printed before the reset so the
+    // numbers still belong to the round that produced them. With telemetry compiled out this is
+    // an empty string, which is why the emptiness is what is tested rather than the feature.
+    let line = crate::metrics::report_round(&metrics, &format!("{winner:?}"));
+
+    if !line.is_empty() {
+        info!("{line}");
+    }
+
+    let next_round = metrics.round_number() + 1;
+
+    metrics.start(next_round);
 
     reset.write(RoundReset {
         winner,
-        seed: seed.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407),
+        seed: crate::next_round_seed(seed.0),
     });
 }
 

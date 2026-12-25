@@ -121,3 +121,7 @@ pub type EntityIdentifier = crate::entity_identifier::EntityIdentifier;
 pub type AiLodLevelPrimitive = u8;
 
 pub type RequestKey = u64;
+
+/// A key used to provide a canonical ordering to decision messages based on *request* time, 
+/// rather than *response* time - to re-serialize the results of parallelized decisions downstream.
+pub type MessageOrderKey = (u64, usize);

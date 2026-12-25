@@ -9,7 +9,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use alloc::collections::VecDeque;
 
 use bevy::{ecs::{entity::{EntityHashMap, EntityHashSet}, message::MessageId}, prelude::*};
-use crate::decision_loop::DecisionEngineConfig;
+use crate::{decision_loop::DecisionEngineConfig, types::MessageOrderKey};
 use crate::types::{self, ActionContextRef, RequestKey};
 
 /// The core details about the action selection decision. 
@@ -69,6 +69,9 @@ pub struct AiActionPickedEvent {
     /// The AI that picked this Action for execution. 
     pub entity: Entity,
 
+    /// An index of the corresponding request in the input batch, for re-sorting to deterministic order.
+    pub message_order_key: MessageOrderKey,
+
     /// The actual details of the decisions.
     pub payload: AiActionPickedPayload
 }
@@ -76,6 +79,7 @@ pub struct AiActionPickedEvent {
 impl AiActionPickedEvent {
     pub fn new(
         ai_owner: Entity,
+        message_order_key: MessageOrderKey, 
         action_key: crate::types::ActionKey,
         action_name: String,
         action_id: crate::identifiers::ActionId,
@@ -107,6 +111,7 @@ impl AiActionPickedEvent {
 
         Self {
             entity: ai_owner,
+            message_order_key: message_order_key,
             payload
         }
     }
@@ -126,6 +131,9 @@ impl AiActionPickedEvent {
 pub struct AiActionPickedMessage {
     /// The AI that picked this Action for execution. 
     pub entity: Entity,
+
+    /// An index of the corresponding request in the input batch, for re-sorting to deterministic order.
+    pub message_order_key: MessageOrderKey,
 
     /// The actual details of the decisions.
     pub payload: AiActionPickedPayload
@@ -165,6 +173,7 @@ impl AiActionPickedMessage {
 
         Self {
             entity: ai_owner,
+            message_order_key: (0, 0),
             payload
         }
     }
@@ -536,7 +545,13 @@ impl AiActionDispatchToUserCode {
 #[derive(Message)]
 pub struct NoDecisionMessage {
     pub entity: Option<Entity>,
+
+    /// A correlation key for matching responses to requests; optional.
     pub request_key: Option<RequestKey>,
+
+    /// An index of the corresponding request in the input batch, for re-sorting to deterministic order.
+    pub message_order_key: MessageOrderKey,
+
     /// IMPORTANT: If used, comments are meant to be hardcoded, NUL-TERMINATED strings. 
     /// The nul at the end is critical for FFI-safety - failure to include may cause panics. 
     pub comment: Option<&'static str>,
@@ -573,6 +588,7 @@ mod tests {
 
         commands.trigger(AiActionPickedEvent {
             entity: entity.into(),
+            message_order_key: (0, 0),
             payload: AiActionPickedPayload { 
                 action_name: "TestAction".into(),
                 action_id: crate::identifiers::ActionId::from_name("TestAction"),

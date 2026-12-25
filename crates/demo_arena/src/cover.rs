@@ -44,6 +44,7 @@ use crate::vision;
 pub(crate) const CONSIDERATION_COVER_DISTANCE: &str = "arena::CoverDistance";
 pub(crate) const CONSIDERATION_APPROACH: &str = "arena::Approach";
 pub(crate) const CONSIDERATION_COVER_EXPOSURE: &str = "arena::CoverExposure";
+pub(crate) const CONSIDERATION_STALE_COVER: &str = "arena::StaleCover";
 pub(crate) const FETCHER_COVER: &str = "arena::CoverCandidates";
 
 /// How long a remembered cover cell stays worth walking to.
@@ -57,7 +58,12 @@ pub(crate) const COVER_TTL: u64 = 30 * crate::hive::TICKS_PER_SECOND;
 ///
 /// Not every frame: cover does not move, and the scan costs a line-of-sight test per visible
 /// cover cell per agent. Four times a second is faster than anyone can walk out of a room.
-const SCAN_PERIOD: f32 = 0.25;
+///
+/// How many ticks between cover scans. A quarter second at 64 ticks to the second.
+///
+/// Ticks rather than seconds: a wall-clock scan rate makes what an agent knows a property of the
+/// frame rate, and a seed that does not pin what an agent knows does not pin the round.
+const SCAN_PERIOD_TICKS: u64 = 16;
 
 /// How many candidates the fetcher offers the decision loop.
 ///
@@ -125,8 +131,13 @@ impl MemorySlotMarker for RecentCoverSlot {
 /// How long a cover cell the agent has occupied stays recalled.
 const RECENT_COVER_TTL: u64 = 120 * crate::hive::TICKS_PER_SECOND;
 
-/// The two ring slots the occupied cells live in: `[0]` is the newest.
-const RECENT_KEYS: [&str; 2] = ["recent:0", "recent:1"];
+/// The ring slots the occupied cells live in: `[0]` is the newest.
+///
+/// Four, not two. A ring of two only remembers the last two places, and a round trip usually
+/// passes through at least one more cover target on the way back - so by the time the agent
+/// returns to A, A has fallen out of memory and nothing can notice the loop. Four covers a bounce
+/// with a stop in between, and is still cheap enough to be a memory rather than a map.
+const RECENT_KEYS: [&str; 4] = ["recent:0", "recent:1", "recent:2", "recent:3"];
 
 /// The memory key for a cell.
 pub(crate) fn cover_key(cell: (i32, i32)) -> ReflectMapKey {
@@ -141,9 +152,15 @@ pub fn remember_visited(memory: &Memory, cell: (i32, i32), mask: u8, tick: u64) 
     let now = MemoryTick(tick);
 
     // Shift first, so the newest observation is always in `[0]` and the third one falls off.
-    if let Some(previous) = memory.read::<RecentCoverSlot>(Cow::Borrowed(RECENT_KEYS[0]), now) {
+    for slot in (1..RECENT_KEYS.len()).rev() {
+        let Some(previous) =
+            memory.read::<RecentCoverSlot>(Cow::Borrowed(RECENT_KEYS[slot - 1]), now)
+        else {
+            continue;
+        };
+
         memory.write::<RecentCoverSlot>(
-            Cow::Borrowed(RECENT_KEYS[1]),
+            Cow::Borrowed(RECENT_KEYS[slot]),
             previous,
             MemoryTtl(RECENT_COVER_TTL),
             now,
@@ -189,17 +206,17 @@ pub fn scan_cover(
     arena: Res<Arena>,
     clock: Res<CraniumClock>,
     hive: Res<TeamHive>,
+    epoch: Res<crate::RoundEpoch>,
     agents: Query<(&Position, &Facing, &MemoryComponent), With<Agent>>,
-    time: Res<Time>,
-    mut since: Local<f32>,
+    mut last: Local<u64>,
 ) {
-    *since += time.delta_secs();
+    let now = crate::round_ticks(clock.tick(), epoch.0, &mut last);
 
-    if *since < SCAN_PERIOD {
+    if now.saturating_sub(*last) < SCAN_PERIOD_TICKS {
         return;
     }
 
-    *since = 0.;
+    *last = now;
 
     let tick = clock.tick();
     let cells = arena.cover_cells();
@@ -336,6 +353,51 @@ fn approach(
     Some(Arena::distance(candidate, enemy_cell) as f32)
 }
 
+/// How close a candidate has to be to a cell the agent has recently occupied to count as going
+/// back.
+///
+/// One cell, because the ring already holds the exact cells stood on: a neighbour is a different
+/// position taken up, not a retreat to the same one.
+const STALE_COVER_RADIUS: i32 = 1;
+
+/// The multiplier a just-vacated cell is scored with.
+///
+/// Not zero: hugging the wall you came from is sometimes the right answer - it is cover, and it is
+/// known - so this only has to be low enough that anything comparable wins.
+const STALE_COVER_PENALTY: f32 = 0.25;
+
+/// Penalises falling back to the cover cell this agent just left.
+///
+/// Two defensible cells and no reason to prefer either is how an agent ends up walking A to B and
+/// B to A until one of them wins the fight by accident. The ring in `RecentCoverSlot` already
+/// remembers where the agent has stood, so this reads it rather than growing a second memory, and
+/// returns the penalty only for cells the agent has actually occupied - a cell merely *seen* is
+/// still fair game, which keeps the scan's output useful.
+fn stale_cover(
+    inputs: ConsiderationInputs,
+    memories: Query<&MemoryComponent>,
+    clock: Res<CraniumClock>,
+) -> Option<f32> {
+    let (ai, _pawn, ctx, _action, _params) = inputs.0;
+
+    let candidate = unpack(*ctx.map.get::<CellMarker>(COVER_KEY.into())?);
+
+    let memory = memories.get(ai).ok()?;
+    let now = MemoryTick(clock.tick());
+
+    for key in RECENT_KEYS {
+        let Some(visited) = memory.0.read::<RecentCoverSlot>(Cow::Borrowed(key), now) else {
+            continue;
+        };
+
+        if Arena::distance(candidate, visited.cell()) <= STALE_COVER_RADIUS {
+            return Some(STALE_COVER_PENALTY);
+        }
+    }
+
+    Some(1.)
+}
+
 /// How hidden a candidate is from the enemies this agent knows about.
 ///
 /// One is fully covered, zero is standing in the open in front of all of them. A candidate counts
@@ -412,6 +474,7 @@ pub fn register(app: &mut App) -> &mut App {
         .register_consideration(cover_distance, CONSIDERATION_COVER_DISTANCE)
         .register_consideration(approach, CONSIDERATION_APPROACH)
         .register_consideration(cover_exposure, CONSIDERATION_COVER_EXPOSURE)
+        .register_consideration(stale_cover, CONSIDERATION_STALE_COVER)
         .register_action_handler(take_cover_handler, crate::combat::ACTION_COVER)
 }
 

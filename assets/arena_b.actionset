@@ -1,0 +1,481 @@
+// This is the BLUE team menu for an A/B round: the same menu as arena.actionset with two
+// changes, so one menu can be put on each team and the round winners read off.
+//
+//   1. arena::OffAxis runs over min -1 max 1 instead of 0..1: a quarter turn is now worth
+//      0.75 of the score rather than 0.5, because a quarter turn away from a close enemy
+//      still means the enemy is outside the cone.
+//   2. The Turn recency penalty window is 16 ticks (a quarter second) instead of 64 (a
+//      second): an enemy that ran past is often only out of the cone for a step or two.
+//
+// The demo AI menu, as data rather than code.
+//
+// Every name here is a key registered by the demo Rust: Actions are the verbs, Considerations
+// are the metrics.
+//
+// Priorities follow the IAUS ladder rather than being spread wherever ties needed breaking. The
+// score is `considerations * priority`, so a priority is a *class* of urgency and not a
+// tie-break: several Actions share a class on purpose, and the Considerations decide inside it.
+//
+//   9     emergency        must happen now or it is too late - and paid for with a harsh
+//                          gauntlet, because a high bias with an easy gate would be picked
+//                          every time. See arena::CallForHelp.
+//   7     threat imminent  the fight: shooting, taking cover, answering a call for help, and
+//                          turning towards an enemy known to be outside the cone. Facing a
+//                          threat belongs in the fight, not in the manoeuvre afterwards - an
+//                          agent that cannot see the enemy shooting it is not fighting.
+//   5     manoeuvring      where to be and where to look while it is on: flanking, advancing,
+//                          searching
+//   3     normal life      duties with no threat in sight
+//   1     idle             what fills the time when nothing needs doing
+//
+// Few values, many Actions each: if every Action had its own number the menu would be a ranking
+// of the designer's preferences rather than a set of Considerations that can decide for
+// themselves, and a shared class is what leaves a Consideration something to do. When an Action
+// needs to beat a class-mate more often, tighten or loosen its Considerations before reaching
+// for the priority.
+ActionSet(
+    name: "arena::ArenaActionsB",
+    actions: [
+        ActionTemplate(
+            action_key: "arena::Shoot",
+            name: "Shoot",
+            context_fetcher: "arena::NearestEnemy",
+            priority: 7.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::CanShoot",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+        
+        // Movement, the way it is meant to be fought: the fetcher offers every cover cell this
+        // agent has seen, and the considerations pick the one that is close, near the enemy, and
+        // hidden from it. There is no "go to the enemy" action; advancing is a cover cell on the
+        // enemy's side of the room.
+        ActionTemplate(
+            action_key: "arena::TakeCover",
+            name: "TakeCover",
+            context_fetcher: "arena::CoverCandidates",
+            priority: 7.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Exposure",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::CoverExposure",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Square",
+                ),
+                ConsiderationData(
+                    consideration: "arena::CoverDistance",
+                    min: 0.0,
+                    max: 14.0,
+                    curve: "AntiLinear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::Approach",
+                    min: 0.0,
+                    max: 26.0,
+                    curve: "AntiLinear",
+                ),
+                // Hysteresis, the spatial kind: a cell this agent has just stood on is cover it
+                // has already used. Penalised rather than banned, because going back to a known
+                // wall is sometimes right - it just should not be the default answer to "pick a
+                // cover cell" twice in a row. This is what stops A-B-A-B ping-pong.
+                ConsiderationData(
+                    consideration: "arena::StaleCover",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // Cooperation: of two equally good cells, take the one that forms a pair - beside a
+                // teammate, in sight of them, and with both firing lanes open. A lane that runs
+                // through the leader is a hard zero here; full marks for an agent with nobody to
+                // pair with.
+                ConsiderationData(
+                    consideration: "arena::CoversTeammate",
+                    min: 0.35,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+        
+        // Searching for a cold trail, moving the way everything else moves: cover to cover,
+        // with the squad, not while under fire. The Context is the cover candidates - the
+        // same set Advance and TakeCover score - and the handler walks to the chosen cell, so
+        // a search approaches the contact through cover instead of beelining for the spot the
+        // enemy was last reported at.
+        ActionTemplate(
+            action_key: "arena::Search",
+            name: "Search",
+            context_fetcher: "arena::CoverCandidates",
+            priority: 5.0,
+            considerations: [
+                // The gate: a fresh sighting vetoes the Action (Hunting is zero until the report
+                // has aged). Search is for a trail that has gone cold.
+                ConsiderationData(
+                    consideration: "arena::Hunting",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // Not while somebody has a line on this cell.
+                ConsiderationData(
+                    consideration: "arena::FreeToWalk",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // Nearest cover to the contact scores best: cover, not the contact point.
+                ConsiderationData(
+                    consideration: "arena::Approach",
+                    min: 2.0,
+                    max: 14.0,
+                    curve: "AntiSquare",
+                ),
+                ConsiderationData(
+                    consideration: "arena::CoverExposure",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Square",
+                ),
+                // A search is a squad job: no wandering off alone, no walking out of the leash.
+                ConsiderationData(
+                    consideration: "arena::Cohesion",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::SquadLeash",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::CoversTeammate",
+                    min: 0.35,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::StaleCover",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),        
+        
+        ActionTemplate(
+            action_key: "arena::Wander",
+            name: "Wander",
+            context_fetcher: "arena::IdleSelf",
+            priority: 1.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Always",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // No merry jog while somebody has a line on this cell: the veto is what puts a
+                // firefight above walking about. FreeToWalk is one when nothing known has a line on this
+                ConsiderationData(
+                    consideration: "arena::FreeToWalk",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // And no merry jog from behind good cover either. Tucked in and unseen is
+                // already a better position than whatever the walk would reach, and staying in
+                // it is what overwatch is.
+                ConsiderationData(
+                    consideration: "arena::Unsettled",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),        
+        
+        ActionTemplate(
+            action_key: "arena::RequestReinforce",
+            name: "RequestReinforce",
+            context_fetcher: "arena::IdleSelf",
+            priority: 9.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::CallForHelp",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),        
+        
+        ActionTemplate(
+            action_key: "arena::Reinforce",
+            name: "Reinforce",
+            context_fetcher: "arena::SquadContext",
+            priority: 7.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::AnswerCall",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+        
+        // Turning is an Action like any other: it costs a decision, it has to win against
+        // walking, and it is scored by how wrong the agent's heading is. That is what lets a
+        // squad turn to face a shot from behind without giving up its plan.
+        ActionTemplate(
+            action_key: "arena::Turn",
+            name: "Turn",
+            context_fetcher: "arena::RememberedEnemies",
+            priority: 7.0,
+            considerations: [
+                // The gate: is this one already in the cone? Mapped through AntiLinear, a target
+                // in sight lands on zero - there is no score to win by turning to face someone
+                // the agent is already looking at. That is what lets the two below stay mild:
+                // they only ever see targets that are outside the cone.
+                ConsiderationData(
+                    consideration: "arena::NotInSight",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // How far round the turn is: a quarter turn is 0.5, a half turn 1.0. Linear, not
+                // Square - a quarter-turn away from a close enemy is still an enemy outside the
+                // cone, and must not cost three quarters of the score.
+                ConsiderationData(
+                    consideration: "arena::OffAxis",
+                    min: -1.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // And what the turn buys: the share of everything the agent knows about that
+                // this heading would put in the cone. Turning to see two enemies beats turning
+                // to see one; with a single contact it is 1.0, and the angle is the whole cost.
+                ConsiderationData(
+                    consideration: "arena::Reveal",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                
+                // Hysteresis, the temporal kind, straight from core. `face_targets` concludes a
+                // Turn as soon as the heading is applied, so for one second afterwards (64
+                // ticks) this same Action on this same enemy scores zero: the agent has already
+                // looked, and looking again is the twitch this is here to prevent. The window
+                // expiring is what lets an occasional sweep still happen.
+                ConsiderationData(
+                    consideration: "cranium:recency_penalty",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                    params: {
+                        "window": 16,
+                    },
+                ),
+            ],
+        ),
+
+        // The sibling of TakeCover: a healthy, brave agent closes on an enemy, but it closes on
+        // an *assault position* - a cover cell near the enemy - rather than on the enemy's own
+        // cell. The same candidate set TakeCover scores, weighted the other way round: cover is a
+        // bonus here rather than the point, and being close to the fight matters more than being
+        // hidden.
+        ActionTemplate(
+            action_key: "arena::Advance",
+            name: "Advance",
+            context_fetcher: "arena::CoverCandidates",
+            priority: 5.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Commitment",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // How close the position is to the enemy: the closing half of advancing.
+                // AntiSquare rather than AntiLinear: the same ordering, a flatter top. Going
+                // from 8 tiles to the muzzle buys less than it did under a linear falloff, so
+                // the curve says "do not stay far away" more than it says "get closer".
+                ConsiderationData(
+                    consideration: "arena::Approach",
+                    min: 2.0,
+                    max: 14.0,
+                    curve: "AntiSquare",
+                ),
+                // And how well it is covered while you are there: the "favour cover" half.
+                ConsiderationData(
+                    consideration: "arena::CoverExposure",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Square",
+                ),
+                // Only one of the pair pushes: the agent nearest the enemy leads, and the one
+                // behind is pulled out of Advance and into the echelon position TakeCover chose.
+                ConsiderationData(
+                    consideration: "arena::PointMan",
+                    min: 0.2,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // "Don't chase that straggler on your own." An advance is scored on whether it
+                // carries the agent towards its squad or away from it, so a lone agent with a
+                // distant contact still wants to walk, but wants to walk with company. The marked
+                // Point Man scores neutral here and goes where the job takes it.
+                ConsiderationData(
+                    consideration: "arena::Cohesion",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // The leash, in buckets rather than in cells. The squad holds the ground it is
+                // standing on; one bucket further is the Point Man's business; two buckets out is
+                // nobody's. This is what stops the man on point from running headlong into an
+                // enemy stronghold: past one bucket he scores like everyone else, which is badly.
+                ConsiderationData(
+                    consideration: "arena::SquadLeash",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // The odds: a cell in a sector the squad believes is held against it scores badly,
+                // so an outnumbered advance is declined rather than merely priced higher. This is
+                // the decision-level twin of the routing's sector term: the price makes a walk
+                // dearer, this says the walk is not worth it. The visual flavour (`arena::VisualOdds`)
+                // is registered too and swaps in here for the same effect, within noise.
+                ConsiderationData(
+                    consideration: "arena::Odds",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // The share of a free cell: one over one plus the guns on it left uncovered by a squad-mate
+                // standing alongside. A clear cell scores one, one gun half, two a third - and it
+                // never reaches zero, because a raw zero would veto the Action outright rather
+                // than damp it.
+                ConsiderationData(
+                    consideration: "arena::UnderFire",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // Advance picks a cover cell too, and with two cells of equal worth the
+                // nearest one alternates: A, then B, then A. The same penalty TakeCover uses,
+                // so advancing does not pace between two cells either.
+                ConsiderationData(
+                    consideration: "arena::StaleCover",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+
+        // Flanking, as distinct from advancing: the same candidate cover, scored by whether it is a
+        // position the squad called out for you - a blind side of an enemy somebody else can see.
+        // Kept as its own Action so local cover (TakeCover, Advance) and squad-suggested positions
+        // stay separate things that can be tuned, argued with, and measured apart.
+        ActionTemplate(
+            action_key: "arena::Flank",
+            name: "Flank",
+            context_fetcher: "arena::CoverCandidates",
+            priority: 5.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::FlankPosition",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // A flank is still a firing position: cover is the second half of it.
+                ConsiderationData(
+                    consideration: "arena::CoverExposure",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Square",
+                ),
+                // And it is still a squad: one bucket of rope, same as everything else.
+                ConsiderationData(
+                    consideration: "arena::SquadLeash",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // A flank is still a fight to be walked into, so the same odds apply: a position
+                // that puts this agent alone in a held sector is a worse flank than one that does
+                // not. Note this is the intended second half of the flank - it moves the scout
+                // from "the called cell" to "the called cell we can actually hold".
+                ConsiderationData(
+                    consideration: "arena::Odds",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+
+        // Taking the point is a decision, not a label handed out at spawn. Unclaimed keeps it a
+        // once-per-squad decision - the claimant's own copy scores zero, so nobody re-claims - and
+        // Vitality decides *who*: a healthy agent outscores a wounded one, and the wounded one
+        // only inherits the job when there is nobody else left to take it.
+        ActionTemplate(
+            action_key: "arena::ClaimPoint",
+            name: "ClaimPoint",
+            context_fetcher: "arena::IdleSelf",
+            priority: 3.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Unclaimed",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // Square: the point goes to whoever is healthy. At half health the same agent
+                // scores 0.25, which is out of the running rather than merely behind - the
+                // wounded inherit the point only when there is nobody healthy left to take it.
+                ConsiderationData(
+                    consideration: "arena::Vitality",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Square",
+                ),
+            ],
+        ),
+
+        // The bottom rung. 0.01 rather than 0, so it is still a choice the engine makes when
+        // nothing else scores - an agent that does nothing, standing where it is and watching
+        // what it was already facing. It exists so that "stay put" is an option: without it the
+        // lowest-priority Action is Wander, and an agent in perfect cover walks out of it
+        // because walking is all there is left to pick.
+        ActionTemplate(
+            action_key: "arena::Idle",
+            name: "Idle",
+            context_fetcher: "arena::IdleSelf",
+            priority: 0.01,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Always",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+    ],
+)

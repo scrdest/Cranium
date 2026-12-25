@@ -35,6 +35,13 @@ version = "0.4.0"
 path = "../actionset_loader"
 
 [features]
-default = ["logging"]
+default = ["logging", "telemetry"]
 
 logging = ["cranium-core/logging"]
+
+# Round telemetry: the per-round metrics line (blind and rear shots, kills by arc, squad cover,
+# pick mix). On by default because it is how the demo is measured - and a feature so the logging
+# can be dropped from a release build with `--no-default-features --features logging` rather than
+# by editing the source. Nothing in the rules depends on it: with this off the demo plays
+# identically, it just stops reporting.
+telemetry = []

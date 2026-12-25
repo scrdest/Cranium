@@ -39,6 +39,10 @@ cranium-ffi = {version = "0.4.0", path = "crates/cranium_ffi", optional = false}
 [features]
 default = ["logging", "std", "ai_server", "debug", "register_common_types", "hysteresis"]
 
+# Allows Cranium to parallelize decisions across multiple CPU threads for extra bandwidth, 
+# at the cost of having to deal with potential nondeterminism in the output ordering.
+parallelism = ["cranium-core/parallelism"]
+
 bevy_dynamic_linking = ["cranium-core/bevy_dynamic_linking"]
 
 # Keys ReflectMaps by the user-defined NAME instead of the typepath. See cranium-core's
