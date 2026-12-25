@@ -123,6 +123,9 @@ pub(crate) const ACTION_REQUEST: &str = "arena::RequestReinforce";
 pub(crate) const ACTION_REINFORCE: &str = "arena::Reinforce";
 pub(crate) const ACTION_WANDER: &str = "arena::Wander";
 const ACTION_ADVANCE: &str = "arena::Advance";
+pub(crate) const ACTION_OVERWATCH: &str = "arena::Overwatch";
+pub(crate) const CONSIDERATION_WARD: &str = "arena::Ward";
+pub(crate) const CONSIDERATION_BACKED: &str = "arena::Backed";
 pub(crate) const TARGET_KEY: &str = "target";
 
 /// Marks a `Context` entry that holds the entity this Action would act on.
@@ -189,6 +192,9 @@ pub fn register(app: &mut App) -> &mut App {
         .register_action_handler(flank_handler, ACTION_FLANK)
         .register_action_handler(advance_handler, ACTION_ADVANCE)
         .register_action_handler(turn_handler, ACTION_TURN)
+        .register_consideration(ward, CONSIDERATION_WARD)
+        .register_consideration(backed, CONSIDERATION_BACKED)
+        .register_action_handler(overwatch_handler, ACTION_OVERWATCH)
         // Patrol is contributed by the waypoint entities: this is the demo exercising the
         // SmartObject path, where an object advertises a menu rather than an Action.
         .register_context_fetcher(crate::waypoints::waypoint_context, FETCHER_WAYPOINTS)
@@ -868,6 +874,145 @@ fn point_man(
     let trails = (Arena::distance(here.cell(), there) - nearest) as f32;
 
     Some((1. - trails / LEAD_FALLOFF).clamp(0., 1.))
+}
+
+/// What the squad looks like right now, as far as "who covers whom" is concerned.
+///
+/// A snapshot of the world and nothing more: who can see the contact from where they stand, and
+/// who is on the move. There is no turn order, no role and no counter here - the bounding rhythm
+/// is what two Actions score off this same picture, `arena::Ward` for the hold and
+/// `arena::Backed` for the walk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SquadWatch {
+    /// There is a squad-mate alive and about.
+    pub squad: bool,
+    /// The nearest known contact is in this agent's own cone from where it stands.
+    pub own: bool,
+    /// A squad-mate has that contact in its cone and is standing still.
+    pub covered: bool,
+    /// A squad-mate is walking a route right now.
+    pub bounding: bool,
+}
+
+/// "Am I the one who should be standing still and watching?"
+///
+/// One when this agent has the contact in its own cone and a squad-mate is on the move - somebody
+/// has to cover the bound. Zero otherwise, and the zero is the point: the hold is a *reaction* to
+/// somebody bounding, not a resting state. A hold that is worth something when nobody is walking
+/// is a hold two men will both pick, and a pair standing in cover waiting for the other one to
+/// move first is a stalemate with extra steps - the round simply stops. Zero also covers "there
+/// is nothing to watch" and "there is nobody to bound with": a lone survivor does not need an
+/// overwatch.
+pub(crate) fn ward_score(watch: &SquadWatch) -> f32 {
+    match watch.own && watch.squad && watch.bounding {
+        true => 1.,
+        false => 0.,
+    }
+}
+
+/// "Can I move - is somebody covering me?"
+///
+/// Full marks when a stationary squad-mate has the contact in its cone, half without. A bias and
+/// not a gate: a squad that has nobody to cover it still advances, just not as cheerfully.
+pub(crate) fn backed_score(watch: &SquadWatch) -> f32 {
+    match watch.covered {
+        true => 1.,
+        false => 0.5,
+    }
+}
+
+/// Reads a [`SquadWatch`] off the world for one agent.
+///
+/// The contact is the nearest one the agent knows of - the same one the squad is fighting - and
+/// "covering" means having it in your cone from where you stand with your feet still. One tick
+/// of looking is enough: this is what the agent can see right now, which is exactly what the
+/// decision it informs is about.
+fn read_watch(
+    ai: Entity,
+    agents: &Query<
+        (Entity, &Position, &Facing, &Team, &Health, Option<&crate::movement::Route>),
+        With<Agent>,
+    >,
+    arena: &Arena,
+    memories: &Query<&MemoryComponent>,
+    clock: &CraniumClock,
+) -> Option<SquadWatch> {
+    let (_, here, facing, team, _, _) = agents.get(ai).ok()?;
+
+    let memory = memories.get(ai).ok()?;
+
+    let there = crate::hive::contacts(&memory.0, clock)
+        .into_iter()
+        .map(|(_, contact)| contact.cell())
+        .min_by_key(|cell| Arena::distance(here.cell(), *cell));
+
+    let mut watch = SquadWatch {
+        own: there.is_some_and(|cell| crate::vision::sees(arena, here.cell(), facing.0, cell)),
+        ..Default::default()
+    };
+
+    for (entity, position, other_facing, other_team, health, route) in agents.iter() {
+        if entity == ai || *other_team != *team || !health.is_alive() {
+            continue;
+        }
+
+        watch.squad = true;
+
+        if let Some(cell) = there {
+            // Walking is only "bounding" when it is walking *towards* the fight: a mate
+            // patrolling across the map is not something to lay down cover for, and a watcher
+            // who waits for any walk at all to finish waits forever.
+            watch.bounding |= route.is_some_and(|route| {
+                route.next_step().is_some_and(|step| {
+                    Arena::distance(step, cell) < Arena::distance(position.cell(), cell)
+                })
+            });
+
+            if route.is_none()
+                && crate::vision::sees(arena, position.cell(), other_facing.0, cell)
+            {
+                watch.covered = true;
+            }
+        }
+    }
+
+    Some(watch)
+}
+
+/// Bounding overwatch's first half: hold where you are while a mate moves.
+fn ward(
+    inputs: ConsiderationInputs,
+    agents: Query<
+        (Entity, &Position, &Facing, &Team, &Health, Option<&crate::movement::Route>),
+        With<Agent>,
+    >,
+    memories: Query<&MemoryComponent>,
+    arena: Res<Arena>,
+    clock: Res<CraniumClock>,
+) -> Option<f32> {
+    let (ai, _pawn, _ctx, _action, _params) = inputs.0;
+
+    let watch = read_watch(ai, &agents, &arena, &memories, &clock)?;
+
+    Some(ward_score(&watch))
+}
+
+/// Bounding overwatch's other half: a walk is worth more when somebody is watching your back.
+fn backed(
+    inputs: ConsiderationInputs,
+    agents: Query<
+        (Entity, &Position, &Facing, &Team, &Health, Option<&crate::movement::Route>),
+        With<Agent>,
+    >,
+    memories: Query<&MemoryComponent>,
+    arena: Res<Arena>,
+    clock: Res<CraniumClock>,
+) -> Option<f32> {
+    let (ai, _pawn, _ctx, _action, _params) = inputs.0;
+
+    let watch = read_watch(ai, &agents, &arena, &memories, &clock)?;
+
+    Some(backed_score(&watch))
 }
 
 /// Marked as the one who goes first.
@@ -1808,6 +1953,13 @@ pub struct AdvanceTo {
     pub cell: (i32, i32),
 }
 
+/// Bounding overwatch has no intent of its own, and that is the point: holding is what is left
+/// when nothing is asserted. The walk was cleared when the pick changed, and
+/// `movement::face_open_ground` keeps the cone on the nearest contact from there. The handler
+/// exists because a pick has to resolve to *something* to be tracked - a pick with no handler
+/// is a dispatch error in core.
+fn overwatch_handler(_inputs: ActionHandlerInputs, _commands: Commands) {}
+
 /// Turns the chosen Context into an intent component on the agent.
 ///
 /// Advance is scored on cover cells near a known enemy, so its Context carries the assault
@@ -1904,6 +2056,14 @@ pub fn record_decisions(
         // Diagnostic: the pick stream, now in a stable order.
         *sequence += 1;
 
+        // What this slot was doing before this pick - read *before* the new pick is recorded, or
+        // the "did the decision change?" test at the bottom always compares the pick with
+        // itself and the supersede never fires.
+        let previous_pick = slots
+            .get(pick.entity)
+            .ok()
+            .and_then(|slot| last.0.get(&slot.0).cloned());
+
         if let Ok(slot) = slots.get(pick.entity) {
             last.0.insert(slot.0, pick.payload.action_name.to_string());
         }
@@ -1987,7 +2147,6 @@ pub fn record_decisions(
         // Turn) leave the walk alone: an agent does not stop on its way somewhere
         // because it took a shot on the way.
         let in_place = pick.payload.action_name == "Shoot" || pick.payload.action_name == "Turn";
-        let previous_pick = slots.get(pick.entity).ok().and_then(|slot| last.0.get(&slot.0)).cloned();
 
         if previous_pick.as_deref() != Some(pick.payload.action_name.as_str()) && !in_place {
             if let Some(mut agent) = commands.if_alive(pick.entity) {

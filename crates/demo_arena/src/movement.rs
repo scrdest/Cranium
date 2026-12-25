@@ -61,6 +61,16 @@ pub struct Route {
     wait: u32,
 }
 
+impl Route {
+    /// The cell this walk steps to next, if it has one left.
+    ///
+    /// Read by the bounding rule in `brain::read_watch`: a mate is only "on the move" in the
+    /// sense that needs covering if his next step takes him towards the fight.
+    pub(crate) fn next_step(&self) -> Option<(i32, i32)> {
+        self.steps.first().copied()
+    }
+}
+
 /// Plots a route for every agent that wants to go somewhere and has not been given one.
 /// 
 /// Routes are planned once per intent rather than once per frame: a replanned route every frame
@@ -649,20 +659,24 @@ pub fn face_open_ground(
     clock: Res<CraniumClock>,
     epoch: Res<crate::RoundEpoch>,
     mut last: Local<u64>,
-    mut standing: Query<(
-        Entity,
-        &Position,
-        &mut Facing,
-        &mut crate::agents::Jitter,
-        Option<&crate::brain::FaceTarget>,
-        Option<&crate::combat::ShootAt>,
-        Option<&crate::brain::LookAt>,
-        &crate::agents::Slot,
-        &crate::agents::Team,
-    ), (With<Agent>, Without<Route>)>,
+    // One param set because the reflex turns agents it is also reading: the second query is the
+    // whole squad's heading and gait, the first is the agents it may write to.
+    mut queries: ParamSet<(
+        Query<(
+            Entity,
+            &Position,
+            &mut Facing,
+            &mut crate::agents::Jitter,
+            Option<&crate::brain::FaceTarget>,
+            Option<&crate::combat::ShootAt>,
+            Option<&crate::brain::LookAt>,
+            &crate::agents::Slot,
+            &crate::agents::Team,
+        ), (With<Agent>, Without<Route>)>,
+        Query<(&Position, &Facing, &crate::agents::Team, Option<&Route>), With<Agent>>,
+    )>,
     targets: Query<&Position>,
     memories: Query<&cranium_core::memories::MemoryComponent>,
-    squad: Query<(&Position, &crate::agents::Team), With<Agent>>,
 ) {
     let now = crate::round_ticks(clock.tick(), epoch.0, &mut last);
 
@@ -672,7 +686,18 @@ pub fn face_open_ground(
 
     *last = now;
 
-    for (entity, position, mut facing, mut jitter, turned, shoot_at, looking, slot, team) in standing.iter_mut() {
+    // Where everyone is, which way they are looking, and whether they are walking - read once,
+    // before anyone is turned. The reflex is about the squad's coverage, so it has to see the
+    // squad as it was when it started, not as it has just edited it.
+    let everyone: Vec<((i32, i32), Dir, u8, bool)> = queries
+        .p1()
+        .iter()
+        .map(|(position, facing, team, route)| (position.cell(), facing.0, team.0, route.is_some()))
+        .collect();
+
+    for (entity, position, mut facing, mut jitter, turned, shoot_at, looking, slot, team) in
+        queries.p0().iter_mut()
+    {
         let here = position.cell();
 
         // A squad-mate is an obstruction, not scenery. His back cuts a cone off exactly the way
@@ -680,10 +705,20 @@ pub fn face_open_ground(
         // "rear man aims between his leader's shoulder blades" bug. Passed into both the cone
         // width and the contact coverage below, so a heading that only *appears* to see an
         // enemy through a friend scores as the empty view it is.
-        let friends: Vec<(i32, i32)> = squad
+        let friends: Vec<(i32, i32)> = everyone
             .iter()
-            .filter(|(other, other_team)| other_team.0 == team.0 && other.cell() != here)
-            .map(|(other, _)| other.cell())
+            .filter(|(cell, _, other_team, _)| *other_team == team.0 && *cell != here)
+            .map(|(cell, _, _, _)| *cell)
+            .collect();
+
+        // The mates whose cones are already on the ground: a man on the move is not watching
+        // anything, his nose is on his next step.
+        let watchers: Vec<((i32, i32), Dir)> = everyone
+            .iter()
+            .filter(|(cell, _, other_team, moving)| {
+                *other_team == team.0 && *cell != here && !*moving
+            })
+            .map(|(cell, other_facing, _, _)| (*cell, *other_facing))
             .collect();
 
         let current = crate::vision::openness_avoiding(&arena, here, facing.0, &friends);
@@ -760,7 +795,9 @@ pub fn face_open_ground(
             })
             .unwrap_or_default();
 
-        let Some((best, threat, best_score)) = best_heading(&arena, here, facing.0, &known, &friends) else {
+        let Some((best, threat, best_score)) =
+            best_heading(&arena, here, facing.0, &known, &friends, &watchers)
+        else {
             continue;
         };
 
@@ -859,6 +896,7 @@ pub(crate) fn best_heading(
     facing: Dir,
     known: &[(i32, i32)],
     friends: &[(i32, i32)],
+    watchers: &[((i32, i32), Dir)],
 ) -> Option<(Dir, usize, f32)> {
     // What this heading can actually see, and that includes not seeing *through* a squad-mate:
     // an enemy behind a friend is not a target this cone can shoot, so a heading that only holds
@@ -908,6 +946,12 @@ pub(crate) fn best_heading(
     let openness = |dir: Dir| crate::vision::openness_avoiding(arena, here, dir, friends);
     let widest = Dir::ALL.iter().map(|dir| openness(*dir)).fold(openness(facing), f32::max);
 
+    // And the tie-break: of two headings that are worth the same, take the one whose view is
+    // the squad's, not a second copy of a mate's cone. This is the whole of the formation rule -
+    // nothing assigns sectors, the ground a mate already has in his cone simply is not worth
+    // turning for.
+    let share = |dir: Dir| crate::vision::unwatched_ground(arena, here, dir, friends, watchers);
+
     let lean = |dir: Dir| -> f32 {
         if openness(dir) < widest * CLEAR_SHARE {
             return NO_LEAN;
@@ -931,28 +975,35 @@ pub(crate) fn best_heading(
     let mut best_flank = flank(facing);
     let mut best_lean = lean(facing);
     let mut best_score = openness(facing);
+    let mut best_share = share(facing);
 
     for dir in Dir::ALL {
         let seen = coverage(dir);
         let around = flank(dir);
         let leaning = lean(dir);
         let score = openness(dir);
+        let spreading = share(dir);
 
         // More known enemies in the cone wins outright; then more hidden ones faced side-on;
-        // then the flank on the hidden enemy's own side; open ground only decides between
-        // headings that matter equally. A heading that ties the current one stays put.
+        // then the flank on the hidden enemy's own side; then the ground a mate is not already
+        // watching; and only then raw open air, for two headings that see the same new ground.
+        // A heading that ties the current one stays put.
         let better = seen > best_seen
             || (seen == best_seen
                 && (around > best_flank
                     || (around == best_flank
                         && (leaning > best_lean + LEAN_MARGIN
-                            || ((leaning - best_lean).abs() <= LEAN_MARGIN && score > best_score)))));
+                            || ((leaning - best_lean).abs() <= LEAN_MARGIN
+                                && (spreading > best_share + 0.02
+                                    || ((spreading - best_share).abs() <= 0.02
+                                        && score > best_score)))))));
 
         if better {
             best_seen = seen;
             best_flank = around;
             best_lean = leaning;
             best_score = score;
+            best_share = spreading;
             best = dir;
         }
     }
@@ -1378,7 +1429,7 @@ mod test {
             arena.set_wall(8, y);
         }
 
-        let chosen = best_heading(&arena, (5, 6), Dir::North, &[(12, 6)], &[]);
+        let chosen = best_heading(&arena, (5, 6), Dir::North, &[(12, 6)], &[], &[]);
 
         assert_eq!(chosen.map(|(dir, _, _)| dir), Some(Dir::East));
     }
@@ -1391,7 +1442,7 @@ mod test {
             arena.set_wall(8, y);
         }
 
-        assert_eq!(best_heading(&arena, (5, 6), Dir::East, &[(12, 6)], &[]), None);
+        assert_eq!(best_heading(&arena, (5, 6), Dir::East, &[(12, 6)], &[], &[]), None);
     }
 
     #[test]
@@ -1404,7 +1455,7 @@ mod test {
             arena.set_wall(0, y);
         }
 
-        let chosen = best_heading(&arena, (2, 10), Dir::West, &[], &[]);
+        let chosen = best_heading(&arena, (2, 10), Dir::West, &[], &[], &[]);
 
         assert!(matches!(chosen.map(|(dir, _, _)| dir), Some(Dir::East | Dir::North | Dir::South)));
     }
@@ -1422,7 +1473,7 @@ mod test {
         }
 
         // Enemy east of the wall, agent west of it, facing away down the open floor.
-        let chosen = best_heading(&arena, (5, 6), Dir::West, &[(12, 6)], &[]);
+        let chosen = best_heading(&arena, (5, 6), Dir::West, &[(12, 6)], &[], &[]);
 
         assert!(matches!(chosen.map(|(dir, _, _)| dir), Some(Dir::North | Dir::South)));
     }
@@ -1439,7 +1490,7 @@ mod test {
             arena.set_wall(8, y);
         }
 
-        let chosen = best_heading(&arena, (5, 10), Dir::West, &[(12, 5)], &[]);
+        let chosen = best_heading(&arena, (5, 10), Dir::West, &[(12, 5)], &[], &[]);
 
         assert_eq!(chosen.map(|(dir, _, _)| dir), Some(Dir::North));
     }
@@ -1456,12 +1507,29 @@ mod test {
             arena.set_wall(8, y);
         }
 
-        let chosen = best_heading(&arena, (5, 10), Dir::West, &[(12, 2), (12, 10)], &[]);
+        let chosen = best_heading(&arena, (5, 10), Dir::West, &[(12, 2), (12, 10)], &[], &[]);
 
         assert_eq!(
             chosen.map(|(dir, _, _)| dir),
             Some(Dir::North),
             "the lean chose a side that is looking at masonry: {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn a_mates_sector_is_not_watched_twice() {
+        // Two men at the same corner both facing the same way is one cone with a blind side.
+        // With nothing to shoot at, the ground a squad-mate already has in his cone is not worth
+        // turning for - so a man whose own heading is a copy of his mate's turns somewhere else.
+        let arena = Arena::new(21, 21);
+
+        let watchers = [((9, 10), Dir::East)];
+
+        let chosen = best_heading(&arena, (10, 10), Dir::East, &[], &[], &watchers);
+
+        assert!(
+            chosen.is_some_and(|(dir, _, _)| dir != Dir::East),
+            "kept a duplicate of the mate's cone: {chosen:?}"
         );
     }
 
@@ -1472,7 +1540,7 @@ mod test {
         // map is asked. A friend is as solid as a pillar for the purpose of where to look.
         let arena = Arena::new(21, 21);
 
-        let chosen = best_heading(&arena, (10, 10), Dir::East, &[], &[(11, 10)]);
+        let chosen = best_heading(&arena, (10, 10), Dir::East, &[], &[(11, 10)], &[]);
 
         assert!(
             chosen.is_some_and(|(dir, _, _)| dir != Dir::East),
@@ -1486,8 +1554,8 @@ mod test {
         // through the friend must not score as one that has the enemy.
         let arena = Arena::new(21, 21);
 
-        let through = best_heading(&arena, (10, 10), Dir::North, &[(16, 10)], &[(12, 10)]);
-        let clear = best_heading(&arena, (10, 10), Dir::North, &[(16, 10)], &[]);
+        let through = best_heading(&arena, (10, 10), Dir::North, &[(16, 10)], &[(12, 10)], &[]);
+        let clear = best_heading(&arena, (10, 10), Dir::North, &[(16, 10)], &[], &[]);
 
         assert_eq!(clear.map(|(dir, _, _)| dir), Some(Dir::East));
         assert!(
@@ -1506,9 +1574,40 @@ mod test {
             arena.set_wall(8, y);
         }
 
-        let chosen = best_heading(&arena, (5, 6), Dir::West, &[(12, 6), (5, 12)], &[]);
+        let chosen = best_heading(&arena, (5, 6), Dir::West, &[(12, 6), (5, 12)], &[], &[]);
 
         assert_eq!(chosen.map(|(dir, _, _)| dir), Some(Dir::South));
+    }
+
+    use crate::brain::{backed_score, ward_score, SquadWatch};
+
+    #[test]
+    fn the_hold_is_worth_something_only_while_somebody_is_bounding() {
+        // Not a resting state: with nobody walking, there is nothing to cover, and a hold two
+        // men will both pick is a stalemate.
+        let idle = SquadWatch { squad: true, own: true, covered: false, bounding: false };
+        let bounding = SquadWatch { bounding: true, ..idle };
+
+        assert_eq!(ward_score(&bounding), 1.);
+        assert_eq!(ward_score(&idle), 0.);
+    }
+
+    #[test]
+    fn there_is_no_overwatch_without_a_target_or_a_squad() {
+        let alone = SquadWatch { squad: false, own: true, covered: false, bounding: false };
+        let blind = SquadWatch { squad: true, own: false, covered: false, bounding: true };
+
+        assert_eq!(ward_score(&alone), 0.);
+        assert_eq!(ward_score(&blind), 0.);
+    }
+
+    #[test]
+    fn a_covered_bound_beats_an_uncovered_one_but_neither_is_vetoed() {
+        let covered = SquadWatch { squad: true, own: false, covered: true, bounding: false };
+        let bare = SquadWatch { covered: false, ..covered };
+
+        assert_eq!(backed_score(&covered), 1.);
+        assert_eq!(backed_score(&bare), 0.5);
     }
 
     #[test]

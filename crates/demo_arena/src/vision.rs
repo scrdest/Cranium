@@ -121,6 +121,61 @@ pub fn openness_avoiding(
     total / (rays as f32 * RANGE as f32)
 }
 
+/// How much of the ground this heading can see is ground nobody else is looking at.
+///
+/// [`openness_avoiding`] with one more question asked of every sample point: is a squad-mate's
+/// cone already holding it? Two men stacked at the same corner facing the same way are one cone
+/// with a blind side - the ground in front of them is covered twice and the flank of the wall is
+/// not covered at all. Swapping the tie-break from "how wide a view is this" to "how much of
+/// this view is new" is what makes them fan out.
+///
+/// With no watchers it is exactly [`openness_avoiding`]: same rays, same march, nothing
+/// subtracted.
+pub fn unwatched_ground(
+    arena: &Arena,
+    cell: (i32, i32),
+    facing: Dir,
+    blocked: &[(i32, i32)],
+    watchers: &[((i32, i32), Dir)],
+) -> f32 {
+    let base = angle(facing);
+
+    let mut total = 0.;
+    let mut rays = 0;
+
+    for segment in 0..=ARC_SEGMENTS {
+        let opening = -HALF_ANGLE + 2. * HALF_ANGLE * segment as f32 / ARC_SEGMENTS as f32;
+        let (sin, cos) = (base + opening).sin_cos();
+
+        let mut distance = 0.;
+
+        while distance < RANGE as f32 {
+            let x = cell.0 as f32 + cos * distance;
+            let y = cell.1 as f32 - sin * distance;
+
+            let at = (x.round() as i32, y.round() as i32);
+
+            if arena.is_wall(at.0, at.1) || blocked.contains(&at) {
+                break;
+            }
+
+            let watched = watchers
+                .iter()
+                .any(|(eye, watch)| sees(arena, *eye, *watch, at));
+
+            if !watched {
+                total += 0.5;
+            }
+
+            distance += 0.5;
+        }
+
+        rays += 1;
+    }
+
+    total / (rays as f32 * RANGE as f32)
+}
+
 /// The view cone as a polygon in cell space, apex at the origin, pointing along +x.
 ///
 /// A fan of edges rather than a triangle: the opening is a parameter, and a wide cone needs a

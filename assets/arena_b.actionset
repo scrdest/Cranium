@@ -292,6 +292,27 @@ ActionSet(
             ],
         ),
 
+        // Bounding overwatch. One consideration deep, because that is the whole idea: when a
+        // squad-mate is on his feet and moving, the man who has the enemy in his cone stays
+        // where he is and keeps the cone on him. Nothing hands that role out - no turn order, no
+        // watcher flag. It falls out of this Action being worth picking while somebody else is
+        // walking, paired with arena::Backed making the walk worth picking while somebody else
+        // is watching. A lone survivor gets a zero here: there is nobody to bound with.
+        ActionTemplate(
+            action_key: "arena::Overwatch",
+            name: "Overwatch",
+            context_fetcher: "arena::IdleSelf",
+            priority: 5.0,
+            considerations: [
+                ConsiderationData(
+                    consideration: "arena::Ward",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+
         // The sibling of TakeCover: a healthy, brave agent closes on an enemy, but it closes on
         // an *assault position* - a cover cell near the enemy - rather than on the enemy's own
         // cell. The same candidate set TakeCover scores, weighted the other way round: cover is a
@@ -384,6 +405,16 @@ ActionSet(
                     max: 1.0,
                     curve: "Linear",
                 ),
+                // Bounding overwatch's other half: a bound with a stationary squad-mate watching
+                // the contact is worth more than one without. A bias and never a veto - half
+                // marks when nobody is covering - so a squad with nobody to cover it still
+                // moves.
+                ConsiderationData(
+                    consideration: "arena::Backed",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
             ],
         ),
 
@@ -423,6 +454,14 @@ ActionSet(
                 // from "the called cell" to "the called cell we can actually hold".
                 ConsiderationData(
                     consideration: "arena::Odds",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // A flank is a bound too, and it gets the same cover incentive as Advance: the
+                // scout is worth more when somebody is watching him go.
+                ConsiderationData(
+                    consideration: "arena::Backed",
                     min: 0.0,
                     max: 1.0,
                     curve: "Linear",
