@@ -22,7 +22,9 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 use bevy::prelude::*;
 
 use cranium_core::clock::CraniumClock;
-use cranium_core::memories::{MemoryComponent, RegisterMemorySlot};
+use cranium_core::memories::{
+    MemoryComponent, MemorySlot, MemorySlotMarker, RegisterMemorySlot,
+};
 use crate::agents::Health;
 use cranium_core::actions::{AcceptsActionHandlerRegistrations, ActionHandlerInputs};
 use cranium_core::ai::AIController;
@@ -126,6 +128,9 @@ const ACTION_ADVANCE: &str = "arena::Advance";
 pub(crate) const ACTION_OVERWATCH: &str = "arena::Overwatch";
 pub(crate) const CONSIDERATION_WARD: &str = "arena::Ward";
 pub(crate) const CONSIDERATION_BACKED: &str = "arena::Backed";
+pub(crate) const ACTION_SLICE: &str = "arena::Slice";
+pub(crate) const CONSIDERATION_SLICING: &str = "arena::Slicing";
+pub(crate) const FETCHER_CORNERS: &str = "arena::Corners";
 pub(crate) const TARGET_KEY: &str = "target";
 
 /// Marks a `Context` entry that holds the entity this Action would act on.
@@ -154,6 +159,7 @@ pub struct MoveToward(pub Entity);
 /// Called once, from `main`, so the registration list reads as a table of contents for the AI.
 pub fn register(app: &mut App) -> &mut App {
     app.register_memory_slot::<crate::hive::ContactSlot>();
+    app.register_memory_slot::<ClearedCornerSlot>();
     app.register_map_marker::<TargetMarker>()
         .register_context_fetcher(remembered_enemy_contexts, FETCHER_REMEMBERED)
         .register_consideration(hunting, CONSIDERATION_HUNTING)
@@ -195,6 +201,9 @@ pub fn register(app: &mut App) -> &mut App {
         .register_consideration(ward, CONSIDERATION_WARD)
         .register_consideration(backed, CONSIDERATION_BACKED)
         .register_action_handler(overwatch_handler, ACTION_OVERWATCH)
+        .register_context_fetcher(corner_contexts, FETCHER_CORNERS)
+        .register_consideration(slicing, CONSIDERATION_SLICING)
+        .register_action_handler(slice_handler, ACTION_SLICE)
         // Patrol is contributed by the waypoint entities: this is the demo exercising the
         // SmartObject path, where an object advertises a menu rather than an Action.
         .register_context_fetcher(crate::waypoints::waypoint_context, FETCHER_WAYPOINTS)
@@ -287,9 +296,10 @@ fn distance_to_target(
 
 /// How willing this agent is to close the distance, from health and temperament.
 ///
-/// The sibling of `Exposure`, which asks how much the agent wants to hide. Two agents in the same
-/// state can pick different Actions because one rolled a high `courage`: that is the whole point
-/// of a personality, and the reason this is a Consideration and not a branch in a handler.
+/// The sibling of `Vitality`, which the actionset curves into "how much this one wants to hide".
+/// Two agents in the same state can pick different Actions because one rolled a high `courage`:
+/// that is the whole point of a personality, and the reason this is a Consideration and not a
+/// branch in a handler.
 fn commitment(
     inputs: ConsiderationInputs,
     agents: Query<(&Health, &crate::agents::Personality), With<Agent>>,
@@ -361,15 +371,17 @@ fn in_sight(
 
 /// How far round the turn is: half a turn's worth for a quarter turn, all of it for a half turn.
 ///
-/// Zero when there is nothing to turn for - outside hearing, behind a wall, or already facing
-/// the way. The angle is a *cost*, not the reason to turn: a quarter turn that puts a close
-/// enemy back in the cone still beats not turning at all, so the actionset runs this Linear and
-/// lets the gate above do the deciding.
+/// Zero when there is nothing to turn for - out of range, or already facing the way. Not when a
+/// wall is in the way: the Turn is aimed at a *remembered* enemy, and a remembered enemy is one
+/// that is usually out of sight - behind the corner it walked round. Vetoing on the line of sight
+/// made the Action impossible in exactly the case it exists for, and left a knife fight around a
+/// corner with neither side ever turning towards the other. The angle is a *cost*, not the
+/// reason to turn: a quarter turn that puts a close enemy back in the cone still beats not
+/// turning at all, so the actionset runs this Linear and lets the gate above do the deciding.
 fn off_axis(
     inputs: ConsiderationInputs,
     agents: Query<(&Position, &Facing), With<Agent>>,
     memories: Query<&MemoryComponent>,
-    arena: Res<Arena>,
     clock: Res<CraniumClock>,
 ) -> Option<f32> {
     let (ai, _pawn, ctx, _action, _params) = inputs.0;
@@ -385,11 +397,6 @@ fn off_axis(
         return Some(0.);
     }
 
-    // No point turning towards something the wall would hide anyway.
-    if !arena.has_line_of_sight(here.cell(), there) {
-        return Some(0.);
-    }
-
     let wanted = Dir::toward(here.cell(), there);
 
     Some(match wanted == facing.0 {
@@ -402,38 +409,32 @@ fn off_axis(
     })
 }
 
-/// "How much of what I know about would this heading show me?"
+/// "How much of what I know about would this heading point at?"
 ///
 /// A share, not a count: 1.0 when turning towards this target puts every contact the agent
 /// knows about into the cone, 0.5 when it shows half of them. That is what makes turning for
 /// two enemies beat turning for one - and staying a share rather than a raw count keeps the
 /// score from drifting with how many enemies happen to be left alive.
+///
+/// In the cone, not in sight: a contact is a *remembered* place, and a remembered place is
+/// very often behind a wall - the corner the enemy walked round. Counting only what the wall
+/// lets through made this a veto in exactly the case Turn exists for: a knife fight around a
+/// corner, neither side ever turning towards the other because neither could see him.
 fn reveal(
     inputs: ConsiderationInputs,
-    agents: Query<(&Position, &crate::agents::Team), With<Agent>>,
+    agents: Query<&Position, With<Agent>>,
     memories: Query<&MemoryComponent>,
-    arena: Res<Arena>,
     clock: Res<CraniumClock>,
 ) -> Option<f32> {
     let (ai, _pawn, ctx, _action, _params) = inputs.0;
 
     let target = *ctx.map.get::<TargetMarker>(TARGET_KEY.into())?;
 
-    let (here, team) = agents.get(ai).ok()?;
-
-    let here = here.cell();
-
-    // Squad-mates stand in the way of a view exactly as walls do: a heading that can only see a
-    // contact through a friend's back is not a heading that reveals him.
-    let friends: Vec<(i32, i32)> = agents
-        .iter()
-        .filter(|(position, other_team)| other_team.0 == team.0 && position.cell() != here)
-        .map(|(position, _)| position.cell())
-        .collect();
+    let here = agents.get(ai).ok()?.cell();
 
     let memory = memories.get(ai).ok()?;
 
-    let live = agents.get(target).ok().map(|(position, _)| position.cell());
+    let live = agents.get(target).ok().map(|position| position.cell());
     let there = target_cell(ai, target, live, &memories, &clock)?;
 
     let known: Vec<(i32, i32)> = crate::hive::contacts(&memory.0, &clock)
@@ -450,7 +451,7 @@ fn reveal(
 
     let shown = known
         .iter()
-        .filter(|cell| crate::vision::sees_avoiding(&arena, here, heading, **cell, &friends))
+        .filter(|cell| crate::vision::in_cone(here, heading, **cell))
         .count();
 
     Some(shown as f32 / known.len() as f32)
@@ -977,6 +978,251 @@ fn read_watch(
     }
 
     Some(watch)
+}
+
+/// How far away a corner still counts as the next thing on the way.
+///
+/// Eight cells is about a third of the map's width - far enough that the corner is worth walking
+/// to before it drops out of the candidate set, near enough that the set stays a shortlist.
+const CORNER_REACH: i32 = 8;
+
+/// How many corner candidates one decision scores, nearest first.
+const CORNER_CAP: usize = 12;
+
+/// "Where could I stand and see something I cannot see from here?"
+///
+/// One `Context` per corner within reach, in the same shape the cover fetcher uses - a cell to
+/// stand on and the enemy it would be about - so the considerations that already price a position
+/// (`Approach`, `SquadLeash`, `StaleCover`, `Odds`) price a corner without knowing it is one.
+///
+/// A corner is a free cell with masonry on some sides and open ground on others. That is all the
+/// geometry says; whether there is anything blind about it is the consideration's question, not
+/// the fetcher's - the fetcher offers, it does not judge.
+fn corner_contexts(
+    inputs: ContextFetcherInputs,
+    memories: Query<&MemoryComponent>,
+    clock: Res<CraniumClock>,
+    agents: Query<&Position, With<Agent>>,
+    arena: Res<Arena>,
+) -> Vec<ThreadSafeRef<Context>> {
+    let (ai, _pawn, _params) = inputs.0;
+
+    let Ok(memory) = memories.get(ai) else {
+        return Vec::new();
+    };
+
+    let Ok(position) = agents.get(ai) else {
+        return Vec::new();
+    };
+
+    // Same enemy the cover candidates are priced against: the newest report this agent has. With
+    // no report at all the corners are still offered - clearing a corner is how the report gets
+    // made - and the agent is its own reference in the target slot, which reads as "the nearest
+    // one to me" in the considerations that price the walk.
+    let enemy = crate::hive::contacts(&memory.0, &clock)
+        .into_iter()
+        .max_by_key(|(_, contact)| contact.tick)
+        .map(|(entity, _contact)| entity)
+        .unwrap_or(ai);
+
+    let here = position.cell();
+    let mut corners: Vec<(i32, i32)> = Vec::new();
+
+    for dy in -CORNER_REACH..=CORNER_REACH {
+        for dx in -CORNER_REACH..=CORNER_REACH {
+            let cell = (here.0 + dx, here.1 + dy);
+
+            if cell == here || !arena.is_free(cell.0, cell.1) {
+                continue;
+            }
+
+            let walls = Dir::ALL
+                .iter()
+                .filter(|dir| {
+                    let (sx, sy) = dir.step();
+
+                    arena.is_wall(cell.0 + sx, cell.1 + sy)
+                })
+                .count();
+
+            // Masonry on some sides, open ground on others: an edge is not a corner, and a
+            // cubby with walls all round is not a place to look out from.
+            if walls == 0 || walls >= 4 {
+                continue;
+            }
+
+            corners.push(cell);
+        }
+    }
+
+    corners.sort_by_key(|cell| Arena::distance(here, *cell));
+    corners.truncate(CORNER_CAP);
+
+    corners
+        .into_iter()
+        .map(|cell| {
+            let mut map = ReflectMap::default();
+
+            map.insert::<TargetMarker>(TARGET_KEY.into(), enemy);
+            map.insert::<CellMarker>(COVER_KEY.into(), crate::cover::pack(cell));
+
+            ThreadSafeRef::new(Context { map })
+        })
+        .collect()
+}
+
+/// "Is there anything round that corner that I cannot see from here?"
+///
+/// Counts the open sides of the candidate cell that are outside this agent's cone *right now*.
+/// One blind side is worth half, two is a full score; a corner with every side already in view is
+/// vetoed - there is nothing to slice, and walking there would just be walking.
+///
+/// Note what this does not say: nothing here knows about corners, or about how far round the
+/// agent has already looked. It is the same question as "can I see that cell", asked of the
+/// neighbours of a place the agent is not standing on.
+pub(crate) fn slicing_score(
+    arena: &Arena,
+    here: (i32, i32),
+    facing: Dir,
+    cell: (i32, i32),
+) -> f32 {
+    if cell == here {
+        return 0.;
+    }
+
+    let blind = Dir::ALL
+        .iter()
+        .filter(|dir| {
+            let (sx, sy) = dir.step();
+            let next = (cell.0 + sx, cell.1 + sy);
+
+            arena.is_free(next.0, next.1) && !crate::vision::sees(arena, here, facing, next)
+        })
+        .count();
+
+    (blind as f32 / 2.).min(1.)
+}
+
+fn slicing(
+    inputs: ConsiderationInputs,
+    agents: Query<(&Position, &Facing), With<Agent>>,
+    memories: Query<&MemoryComponent>,
+    clock: Res<CraniumClock>,
+    arena: Res<Arena>,
+) -> Option<f32> {
+    let (ai, _pawn, ctx, _action, _params) = inputs.0;
+
+    let cell = crate::cover::unpack(*ctx.map.get::<CellMarker>(COVER_KEY.into())?);
+
+    let (here, facing) = agents.get(ai).ok()?;
+
+    let score = slicing_score(&arena, here.cell(), facing.0, cell);
+
+    if score <= 0. {
+        return Some(0.);
+    }
+
+    let now = clock.tick();
+
+    // Hysteresis, and the geometric score cannot do it on its own: "this corner has a side I
+    // cannot see" is true of almost every corner within reach whichever way the agent turns, so
+    // without a memory of what has been looked at the Action is a treadmill - clear one corner,
+    // turn, and the next corner is blind again forever.
+    //
+    // The fast half is the ActionSet's: `cranium:cooldown` zeroes the whole Action for a window
+    // after any pick of it, whatever corner for. That is the half that matters for a walk - an
+    // agent re-deciding on the way to a corner it has not reached yet is choosing the next corner
+    // every half second, and that is how a slice becomes a way of life.
+    //
+    // The slow half, here: a corner already looked round stays cleared for a while, remembered when
+    // the walk there ends (`movement::slice_the_pie`).
+    if let Ok(memory) = memories.get(ai) {
+        if corner_cleared(&memory.0, now, cell) {
+            return Some(0.);
+        }
+    }
+
+    Some(score)
+}
+
+/// A corner this agent has already looked round.
+#[derive(Debug, Clone, Copy, Reflect)]
+pub struct ClearedCorner {
+    pub x: i32,
+    pub y: i32,
+    pub seen: u64,
+}
+
+/// The slot a cleared corner lives in: one entry per corner, plus the last one for the cooldown.
+#[derive(TypePath)]
+pub struct ClearedCornerSlot;
+
+impl ReflectMapTypeMarker for ClearedCornerSlot {
+    type Value = MemorySlot<ClearedCorner>;
+    const NAME: &'static str = "arena::ClearedCornerSlot";
+}
+
+impl MemorySlotMarker for ClearedCornerSlot {
+    type Base = ClearedCorner;
+}
+
+/// How long a corner the agent has looked round stays cleared.
+///
+/// Long enough for the agent to have walked somewhere else: a corner is cleared from the moment
+/// the walk there ends, and re-checking the same one a few seconds later is pacing, not search.
+pub(crate) const CORNER_CLEARED_TTL_TICKS: u64 = 6 * crate::hive::TICKS_PER_SECOND;
+
+fn cleared_key(cell: (i32, i32)) -> cranium_core::types::ReflectMapKey {
+    std::borrow::Cow::Owned(format!("sliced:{},{}", cell.0, cell.1))
+}
+
+/// Files a corner as looked round.
+pub fn remember_cleared(memory: &cranium_core::memories::Memory, cell: (i32, i32), tick: u64) {
+    let corner = ClearedCorner { x: cell.0, y: cell.1, seen: tick };
+    let now = cranium_core::memories::MemoryTick(tick);
+
+    memory.write::<ClearedCornerSlot>(
+        cleared_key(cell),
+        corner,
+        cranium_core::memories::MemoryTtl(CORNER_CLEARED_TTL_TICKS),
+        now,
+    );
+}
+
+/// Whether this corner has been looked round recently.
+fn corner_cleared(memory: &cranium_core::memories::Memory, tick: u64, cell: (i32, i32)) -> bool {
+    memory
+        .read::<ClearedCornerSlot>(cleared_key(cell), cranium_core::memories::MemoryTick(tick))
+        .is_some()
+}
+
+
+/// The corner this agent is walking to, for the pie turn to find again once it arrives.
+///
+/// The walk itself is an `AdvanceTo` - it is a place to walk to and the router already knows how
+/// to price a route to one. This marker is the half of the pick that survives arrival: when the
+/// route ends the agent is standing at the corner, and `movement::slice_the_pie` turns it to look
+/// down the side it cannot see.
+#[derive(Component, Debug, Clone, Copy)]
+pub struct SliceTo {
+    pub cell: (i32, i32),
+}
+
+fn slice_handler(inputs: ActionHandlerInputs, mut commands: Commands) {
+    let (ai, _pawn, ctx) = inputs;
+
+    let Some(packed) = ctx.map.get::<CellMarker>(COVER_KEY.into()) else {
+        return;
+    };
+
+    let Ok(mut agent) = commands.get_entity(ai) else {
+        return;
+    };
+
+    let cell = crate::cover::unpack(*packed);
+
+    agent.insert(AdvanceTo { cell });
+    agent.insert(SliceTo { cell });
 }
 
 /// Bounding overwatch's first half: hold where you are while a mate moves.
@@ -1730,12 +1976,15 @@ fn unclaimed(
     Some(if taken { 0. } else { 1. })
 }
 
-/// The agent's remaining health as a fraction of full.
+/// The agent's remaining health as a fraction of full: one healthy, zero dead.
 ///
-/// The "don't volunteer while bleeding" half of the claim: a wounded agent scores low and a
-/// healthy squad-mate outscores it, but with nobody else left it still claims - which is the
-/// behaviour asked for, and it falls out of scoring against alternatives rather than being special
-/// cased.
+/// The plain reading of the health bar, and the only health Consideration there is - the shape of
+/// what it means is the ActionSet's business, as it should be. On `ClaimPoint` a wounded agent
+/// scores low and a healthy squad-mate outscores it (but with nobody else left it still claims).
+/// On `Advance` a plain `Linear` curve makes the wound a penalty on closing. On `TakeCover` the
+/// reducing `AntiLinear25%SoftLeak` curve turns the same number into a boost with a floor - a
+/// quarter at full health, one at death's door - so a healthy agent can still take cover and a
+/// wounded one wants to. Tuning any of that is an asset edit, not a recompile.
 fn vitality(inputs: ConsiderationInputs, agents: Query<&Health, With<Agent>>) -> Option<f32> {
     let (ai, _pawn, _ctx, _action, _params) = inputs.0;
 
@@ -2000,6 +2249,29 @@ fn advance_handler(inputs: ActionHandlerInputs, mut commands: Commands) {
 #[derive(Resource, Default)]
 pub struct TurnIdentity(pub Option<cranium_core::identifiers::ActionId>);
 
+/// The id Cranium handed out for the Slice Action, learned from the first pick.
+///
+/// Same reason as [`TurnIdentity`]: "the pie is cut" is a completion only the game can
+/// recognise, and closing the Action out by id is what lets `cranium:recency_penalty` keep an
+/// agent from slicing the corner it has just cleared all over again.
+#[derive(Resource, Default)]
+pub struct SliceIdentity(pub Option<cranium_core::identifiers::ActionId>);
+
+/// The id of Search, learned from the first pick.
+///
+/// Search and Advance share a handler (both are "walk to this cell"), so the walk's completion
+/// has to name which of the two Actions it belongs to: arriving at a cell is the end of the
+/// Search that asked for it and of nothing else. Concluding by id rather than by "whatever is
+/// running" matters because an in-place pick - a Turn or a Shoot taken on the way - is the
+/// incumbent by then, and closing *that* as succeeded is how an agent gets told it has just
+/// finished turning and should not turn again for a second.
+#[derive(Resource, Default)]
+pub struct SearchIdentity(pub Option<cranium_core::identifiers::ActionId>);
+
+/// The id of Advance, for the same reason as [`SearchIdentity`].
+#[derive(Resource, Default)]
+pub struct AdvanceIdentity(pub Option<cranium_core::identifiers::ActionId>);
+
 /// The last action each slot picked, by name.
 ///
 /// The pick stream says *what* an agent decided; this keeps it addressable after the fact, so a
@@ -2019,6 +2291,9 @@ pub fn record_decisions(
     mut agents: Query<&mut ActionHistory, With<Agent>>,
     slots: Query<&Slot>,
     mut turn: ResMut<TurnIdentity>,
+    mut slice: ResMut<SliceIdentity>,
+    mut search: ResMut<SearchIdentity>,
+    mut advance: ResMut<AdvanceIdentity>,
     mut last: ResMut<LastPicks>,
     mut metrics: ResMut<crate::metrics::RoundMetrics>,
     clock: Res<CraniumClock>,
@@ -2158,6 +2433,7 @@ pub fn record_decisions(
                 agent.remove::<crate::waypoints::CruiseTo>();
                 agent.remove::<WanderTo>();
                 agent.remove::<Regrouping>();
+                agent.remove::<SliceTo>();
             }
         }
 
@@ -2169,6 +2445,20 @@ pub fn record_decisions(
         // the turn as finished, and an id is only ever handed out by the pick itself.
         if pick.payload.action_name == "Turn" {
             turn.0 = Some(pick.payload.action_id.clone());
+        }
+
+        // And the same for Slice: `slice_the_pie` reports the pie as cut.
+        if pick.payload.action_name == "Slice" {
+            slice.0 = Some(pick.payload.action_id.clone());
+        }
+
+        // The two walk Actions, whose completion is the walk ending.
+        if pick.payload.action_name == "Search" {
+            search.0 = Some(pick.payload.action_id.clone());
+        }
+
+        if pick.payload.action_name == "Advance" {
+            advance.0 = Some(pick.payload.action_id.clone());
         }
 
         // Whatever was running has been superseded. Not a failure: it simply stopped.

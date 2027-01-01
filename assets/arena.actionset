@@ -52,11 +52,18 @@ ActionSet(
             context_fetcher: "arena::CoverCandidates",
             priority: 7.0,
             considerations: [
+                // How badly this agent wants cover, read straight off its health: the reducing
+                // leaky curve gives it a quarter at full health and one at death's door. The
+                // floor is load-bearing - considerations multiply, so a full-health agent scoring
+                // zero would never take cover at all, and "walk to a defensible spot" is not a
+                // retreat, it is how a healthy agent crosses a room under fire. The health term
+                // decides how much cover matters, not whether it exists. Same Consideration as
+                // Advance's penalty below; only the curve and the range differ.
                 ConsiderationData(
-                    consideration: "arena::Exposure",
+                    consideration: "arena::Vitality",
                     min: 0.0,
                     max: 1.0,
-                    curve: "Linear",
+                    curve: "AntiLinear25%SoftLeak",
                 ),
                 ConsiderationData(
                     consideration: "arena::CoverExposure",
@@ -110,6 +117,39 @@ ActionSet(
             context_fetcher: "arena::CoverCandidates",
             priority: 5.0,
             considerations: [
+                // Commitment: a search that is under way keeps its target until it gets there.
+                // Without it the minimum-range gate below makes the target flicker - the cell
+                // three ahead is legal from here and the one behind becomes legal again after a
+                // step - and the agent walks a two-cell beat for as long as the trail is cold.
+                ConsiderationData(
+                    consideration: "cranium:commit_to_goal",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // Hysteresis: a cover cell the search has just walked to is not searched again.
+                // Arriving ends the Search, and `plan_advance_routes` says so - so for the window
+                // this Action on that cell scores zero, and the next decision has to find
+                // somewhere else to look. Without it the agent stood at the best cover near the
+                // contact being handed the same cell it was already standing on.
+                ConsiderationData(
+                    consideration: "cranium:recency_penalty",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                    params: {
+                        "window": 96,
+                    },
+                ),
+                // A search has to go somewhere: a remembered cover cell within four cells of
+                // where the agent already stands is not a place to look, and a search that
+                // walks three cells out and three cells back has not looked anywhere.
+                ConsiderationData(
+                    consideration: "arena::FarEnough",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
                 // The gate: a fresh sighting vetoes the Action (Hunting is zero until the report
                 // has aged). Search is for a trail that has gone cold.
                 ConsiderationData(
@@ -321,6 +361,17 @@ ActionSet(
                     max: 1.0,
                     curve: "Linear",
                 ),
+                // The wound, as a straight penalty on closing: one at full health, near zero at
+                // death's door. Courage prices the risk; this says the risk is not worth it - an
+                // agent down to a third of its health should be looking for a wall, not for the
+                // next cell towards the muzzle. The same Consideration TakeCover boosts with;
+                // there it wears a reducing leaky curve, here a plain increasing one.
+                ConsiderationData(
+                    consideration: "arena::Vitality",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
                 // How close the position is to the enemy: the closing half of advancing.
                 // AntiSquare rather than AntiLinear: the same ordering, a flatter top. Going
                 // from 8 tiles to the muzzle buys less than it did under a linear falloff, so
@@ -400,6 +451,102 @@ ActionSet(
                 // the contact is worth more than one without. A bias and never a veto - half
                 // marks when nobody is covering - so a squad with nobody to cover it still
                 // moves.
+                ConsiderationData(
+                    consideration: "arena::Backed",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+            ],
+        ),
+
+        // Slicing the pie. The agent walks to a corner and, on arriving, turns to look down the
+        // side of it its cone does not already hold - the ground the turn is about. Whether there
+        // is anything worth slicing there is arena::Slicing's question: a corner whose open sides
+        // are all in view already scores zero and this Action is not picked.
+        ActionTemplate(
+            action_key: "arena::Slice",
+            name: "Slice",
+            context_fetcher: "arena::Corners",
+            // Below the manoeuvre class (5) on purpose: clearing a corner is what an agent
+            // does instead of patrolling past it, not instead of a bound or a search. Above
+            // patrol (3), or nothing would ever get sliced.
+            priority: 4.0,
+            considerations: [
+                // Cooldown: whatever corner this was aimed at, the Action itself is not worth
+                // picking again for a second and a half. Per-corner hysteresis cannot do this
+                // job - the next corner is a different corner, and it has a blind side too - so
+                // without it an agent walks the wall slicing every corner in turn forever.
+                ConsiderationData(
+                    consideration: "cranium:cooldown",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                    params: {
+                        "window": 96,
+                    },
+                ),
+                // Hysteresis: a corner that was just cleared is not worth clearing again. The
+                // pie is reported as cut when the turn happens, which zeroes this Action *on
+                // that corner* for the window - and that is what stops a squads sitting at the
+                // same wall taking turns slicing it at each other forever.
+                ConsiderationData(
+                    consideration: "cranium:recency_penalty",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                    params: {
+                        "window": 96,
+                    },
+                ),
+                // The gate: a corner with an unobserved side is worth walking to, one with
+                // everything already in its cone is not a corner at all.
+                ConsiderationData(
+                    consideration: "arena::Slicing",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // The same "do not dither" damper Advance carries: a fresh pick of this Action
+                // is worth less than a different one on the next decision.
+                ConsiderationData(
+                    consideration: "arena::Commitment",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::Approach",
+                    min: 2.0,
+                    max: 14.0,
+                    curve: "AntiSquare",
+                ),
+                ConsiderationData(
+                    consideration: "arena::SquadLeash",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::Cohesion",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::Odds",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                ConsiderationData(
+                    consideration: "arena::StaleCover",
+                    min: 0.0,
+                    max: 1.0,
+                    curve: "Linear",
+                ),
+                // A corner is worth peering round when somebody is watching your back, and
+                // worth less when nobody is.
                 ConsiderationData(
                     consideration: "arena::Backed",
                     min: 0.0,

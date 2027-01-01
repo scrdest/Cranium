@@ -186,6 +186,14 @@ impl ActionHistory {
             .rev()
             .find(|entry| entry.action == *action && same_context(&entry.context, context))
     }
+
+    /// The most recent entry for this Action, whatever it was aimed at.
+    /// 
+    /// The question [`cooldown`] asks: "how long ago did I last do this?" - as opposed to
+    /// [`most_recent`](Self::most_recent)'s "how long ago did I last do this *to that*?".
+    pub fn most_recent_any(&self, action: &ActionId) -> Option<&HistoryEntry> {
+        self.entries.iter().rev().find(|entry| entry.action == *action)
+    }
 }
 
 /// Whether two Contexts describe the same target.
@@ -228,6 +236,15 @@ pub const INCUMBENT_AFFINITY_KEY: &str = "cranium:incumbent_affinity";
 
 /// The key [`recency_penalty`] is registered under.
 pub const RECENCY_PENALTY_KEY: &str = "cranium:recency_penalty";
+
+/// The key [`cooldown`] is registered under.
+pub const COOLDOWN_KEY: &str = "cranium:cooldown";
+
+/// The key [`commit_to_goal`] is registered under.
+pub const COMMIT_TO_GOAL_KEY: &str = "cranium:commit_to_goal";
+
+/// Ticks a pick keeps [`cooldown`] at zero when the Action does not say otherwise.
+pub const DEFAULT_COOLDOWN_WINDOW_TICKS: u64 = DEFAULT_FAILURE_WINDOW_TICKS;
 
 fn param_score(params: &ConsiderationParams, key: &str) -> Option<ActionScore> {
     params.get(key).and_then(|value| value.as_score())
@@ -309,6 +326,82 @@ pub fn recency_penalty(
     Some(1.0)
 }
 
+/// Takes a candidate to zero while this Action has been picked too recently, whatever at.
+/// 
+/// The Action-level sibling of [`recency_penalty`]. That one asks about a *target*: it forgives a
+/// failure the moment the AI turns to something else. This one asks about the Action itself, and
+/// exists for the Action that keeps being worth doing: clearing a corner, backing off, checking a
+/// flank. Each corner is genuinely a different thing to do and none of them has failed, so no
+/// per-target term can ever say "not again, not yet" - the AI does the same kind of thing to every
+/// neighbour in turn and looks like it is stuck.
+/// 
+/// Window is `window` ticks from the *pick*, by default
+/// [`DEFAULT_COOLDOWN_WINDOW_TICKS`]. It reads the newest entry for the Action in the history, so
+/// the window is real time and not a count of entries - an AI that thinks twice as often gets the
+/// same cooldown, not half of it. `repeatable` does nothing here: an Action that may repeat does
+/// not want a cooldown in the first place.
+pub fn cooldown(
+    inputs: ConsiderationInputs,
+    histories: Query<&ActionHistory>,
+    clock: Res<CraniumClock>,
+) -> ConsiderationOutputs {
+    let (ai, _pawn, _context, action, params) = inputs.0;
+
+    let Ok(history) = histories.get(ai) else {
+        return Some(1.0);
+    };
+
+    let Some(entry) = history.most_recent_any(&action.id) else {
+        return Some(1.0);
+    };
+
+    let window = param_score(&params, WINDOW_PARAM)
+        .unwrap_or(DEFAULT_COOLDOWN_WINDOW_TICKS as ActionScore)
+        .max(0.0) as u64;
+
+    if clock.tick().saturating_sub(entry.tick) > window {
+        return Some(1.0);
+    }
+
+    Some(0.0)
+}
+
+/// Scores the Context this Action is already running against, and nothing else.
+/// 
+/// `1.0` for the incumbent's own target, `0.0` for any other candidate of the same Action, `1.0`
+/// for everything when this Action is not the incumbent. In other words: while an Action is under
+/// way towards a target, that target is the one it is scoring.
+/// 
+/// The trap this closes is a gate that depends on where the AI *is* - a minimum distance, a line of
+/// sight, "close enough to see it now". Such a gate changes legality as the AI moves, so the best
+/// candidate flickers between two neighbours and the AI walks a two-cell beat forever. Deciding
+/// once and committing until the Action ends is the fix, and it is the same fix for every such
+/// gate - which is why it belongs here rather than in each host's consideration set.
+/// 
+/// Nothing here stops *another* Action from taking over: the score of a candidate only competes
+/// with other candidates of the same Action, and the Action itself competes on its priority as
+/// usual. A shot taken on the way still supersedes the walk.
+pub fn commit_to_goal(
+    inputs: ConsiderationInputs,
+    histories: Query<&ActionHistory>,
+) -> ConsiderationOutputs {
+    let (ai, _pawn, context, action, _params) = inputs.0;
+
+    let Ok(history) = histories.get(ai) else {
+        return Some(1.0);
+    };
+
+    let Some(incumbent) = history.incumbent() else {
+        return Some(1.0);
+    };
+
+    if incumbent.action != action.id {
+        return Some(1.0);
+    }
+
+    Some(if same_context(&incumbent.context, &context) { 1.0 } else { 0.0 })
+}
+
 /// Registers the stock considerations.
 ///
 /// The considerations read [`CraniumClock`], which `CraniumPlugin` installs and advances. This
@@ -322,7 +415,9 @@ impl Plugin for HysteresisPlugin {
 
         app.init_resource::<CraniumClock>()
             .register_consideration(incumbent_affinity, INCUMBENT_AFFINITY_KEY)
-            .register_consideration(recency_penalty, RECENCY_PENALTY_KEY);
+            .register_consideration(recency_penalty, RECENCY_PENALTY_KEY)
+            .register_consideration(cooldown, COOLDOWN_KEY)
+            .register_consideration(commit_to_goal, COMMIT_TO_GOAL_KEY);
     }
 }
 

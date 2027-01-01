@@ -35,7 +35,7 @@ use std::borrow::Cow;
 use cranium_core::reflectmap::{ReflectMap, ReflectMapTypeMarker, RegisterReflectMapMarker};
 use cranium_core::types::{ReflectMapKey, ThreadSafeRef};
 
-use crate::agents::{Agent, Facing, Position};
+use crate::agents::{Agent, Facing, Position, Weapon};
 use crate::brain::{TargetMarker, TARGET_KEY};
 use crate::grid::Arena;
 use crate::hive::{self, TeamHive};
@@ -45,6 +45,7 @@ pub(crate) const CONSIDERATION_COVER_DISTANCE: &str = "arena::CoverDistance";
 pub(crate) const CONSIDERATION_APPROACH: &str = "arena::Approach";
 pub(crate) const CONSIDERATION_COVER_EXPOSURE: &str = "arena::CoverExposure";
 pub(crate) const CONSIDERATION_STALE_COVER: &str = "arena::StaleCover";
+pub(crate) const CONSIDERATION_FAR_ENOUGH: &str = "arena::FarEnough";
 pub(crate) const FETCHER_COVER: &str = "arena::CoverCandidates";
 
 /// How long a remembered cover cell stays worth walking to.
@@ -68,9 +69,10 @@ const SCAN_PERIOD_TICKS: u64 = 16;
 /// How many candidates the fetcher offers the decision loop.
 ///
 /// Every remembered candidate would be a `Context` each, and each `Context` a row of
-/// considerations. Six contains the best option in a room this size and stays cheap enough to
-/// evaluate twice a second per agent.
-const CONTEXT_CAP: usize = 6;
+/// considerations. Sixteen rather than six: the nearest cells are the ones the agent is
+/// standing among, and a search that may not look at anything within four cells needs the ones
+/// beyond them to still be in the list.
+const CONTEXT_CAP: usize = 16;
 
 /// How many remembered enemies the exposure test looks at.
 ///
@@ -267,6 +269,14 @@ fn cover_contexts(
 
     let mut remembered = candidates(&memory.0, &clock);
 
+    // A cell the agent is already on, or a step from, is not somewhere to walk to. Arrival is
+    // `distance <= 1` everywhere in the router, so offering one is offering a walk that ends
+    // before it starts - and the remembered cells include the one the agent is standing on, so
+    // Search kept answering "go there" about its own feet: the pick landed, the walk was over
+    // the moment it was planned, and the agent stood still until it decided the same thing again.
+    let here = position.cell();
+    remembered.retain(|candidate| Arena::distance(here, candidate.cell()) > 1);
+
     // Nearest first, so the cap keeps the options that are actually reachable.
     remembered.sort_by_key(|candidate| Arena::distance(position.cell(), candidate.cell()));
     remembered.truncate(CONTEXT_CAP);
@@ -353,6 +363,53 @@ fn approach(
     Some(Arena::distance(candidate, enemy_cell) as f32)
 }
 
+/// How close a candidate may be before walking to it is not a search.
+///
+/// Four cells: a step or two and a turn. A "search" that ends four cells from where it started
+/// has not looked anywhere. A candidate inside this radius is not a place to go, whatever else
+/// is good about it.
+const FAR_ENOUGH_MIN: f32 = 4.;
+
+/// How many more cells it takes to reach a full score.
+///
+/// The gate is the point of the consideration; the ramp above it is only so the Action prefers
+/// the far end of what it is offered over the near edge of it, instead of all legal candidates
+/// scoring the same.
+const FAR_ENOUGH_RAMP: f32 = 2.;
+
+/// Scores a candidate on being somewhere else.
+///
+/// Zero inside `FAR_ENOUGH_MIN` cells of where the agent stands, one from
+/// `FAR_ENOUGH_MIN + FAR_ENOUGH_RAMP` (six) out. Without it a search is a walk between whichever two
+/// remembered cells score best - A, then B three cells away, then A again - because each is the
+/// best cover near the contact and nothing says a search has to go anywhere. Shuffling between
+/// two points is not looking for anything, and that is the behaviour this is here to forbid.
+fn far_enough(
+    inputs: ConsiderationInputs,
+    agents: Query<&Position, With<Agent>>,
+    histories: Query<&cranium_core::hysteresis::ActionHistory>,
+) -> Option<f32> {
+    let (ai, _pawn, context, action, _params) = inputs.0;
+
+    let candidate = unpack(*context.map.get::<CellMarker>(COVER_KEY.into())?);
+    let here = agents.get(ai).ok()?.cell();
+
+    // The cell already being walked to is exempt: it was legal when it was chosen, and closing
+    // to within four cells of it is the walk succeeding, not the walk becoming pointless.
+    if let Ok(history) = histories.get(ai) {
+        if history.incumbent().is_some_and(|incumbent| {
+            incumbent.action == action.id
+                && cranium_core::hysteresis::same_context(&incumbent.context, &context)
+        }) {
+            return Some(1.);
+        }
+    }
+
+    let distance = Arena::distance(here, candidate) as f32;
+
+    Some(((distance - FAR_ENOUGH_MIN) / FAR_ENOUGH_RAMP).clamp(0., 1.))
+}
+
 /// How close a candidate has to be to a cell the agent has recently occupied to count as going
 /// back.
 ///
@@ -401,14 +458,17 @@ fn stale_cover(
 /// How hidden a candidate is from the enemies this agent knows about.
 ///
 /// One is fully covered, zero is standing in the open in front of all of them. A candidate counts
-/// as exposed when an enemy has a clear line to it - the same raycast the shooting code uses, so
-/// "this cell is safe" and "that shot would have hit me" cannot disagree.
+/// as exposed when an enemy has a clear line to it *and* is within that enemy's weapon range -
+/// the same two tests the shooting code uses, so "this cell is safe" and "that shot would have
+/// hit me" cannot disagree. An enemy who cannot shoot that far is not a reason to call a cell
+/// exposed: in a duel at sixteen cells every cell behind the agent is out of range of the
+/// shooter, and that is cover, not exposure.
 fn cover_exposure(
     inputs: ConsiderationInputs,
     arena: Res<Arena>,
     memories: Query<&MemoryComponent>,
     clock: Res<CraniumClock>,
-    agents: Query<&Position, With<Agent>>,
+    agents: Query<(&Position, &Weapon), With<Agent>>,
 ) -> Option<f32> {
     let (ai, _pawn, ctx, _action, _params) = inputs.0;
 
@@ -418,19 +478,26 @@ fn cover_exposure(
 
     let mut threats: Vec<(i32, (i32, i32))> = hive::contacts(&memory.0, &clock)
         .into_iter()
-        .map(|(entity, contact)| {
-            let cell = match agents.get(entity) {
-                Ok(position) => position.cell(),
-                Err(_) => contact.cell(),
+        .filter_map(|(entity, contact)| {
+            let (cell, reach) = match agents.get(entity) {
+                Ok((position, weapon)) => (position.cell(), weapon.range),
+                Err(_) => (contact.cell(), crate::vision::RANGE),
             };
 
-            (Arena::distance(candidate, cell), cell)
+            let distance = Arena::distance(candidate, cell);
+
+            // Out of his reach is out of his sights: a cell he cannot shoot at is not exposed to
+            // him, whatever the line of sight says. Without the range the same wall that hides a
+            // cell from an enemy ten cells away also hides it from one left behind at twenty, and
+            // every candidate in a long-range duel scores as exposed - which leaves the ranking to
+            // `Approach`, and `Approach` walks the agent towards the shooter.
+            (distance <= reach).then_some((distance, cell))
         })
         .collect();
 
     if threats.is_empty() {
-        // Nobody to hide from: every candidate is equally fine, and scoring as though it were
-        // dangerous would leave an agent with no contact sitting still.
+        // Nobody in reach to hide from: every candidate is equally fine, and scoring as though it
+        // were dangerous would leave an agent with no contact sitting still.
         return Some(1.);
     }
 
@@ -475,6 +542,7 @@ pub fn register(app: &mut App) -> &mut App {
         .register_consideration(approach, CONSIDERATION_APPROACH)
         .register_consideration(cover_exposure, CONSIDERATION_COVER_EXPOSURE)
         .register_consideration(stale_cover, CONSIDERATION_STALE_COVER)
+        .register_consideration(far_enough, CONSIDERATION_FAR_ENOUGH)
         .register_action_handler(take_cover_handler, crate::combat::ACTION_COVER)
 }
 

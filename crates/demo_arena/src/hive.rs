@@ -390,6 +390,64 @@ impl TeamHive {
 /// How long a call for help stays answerable, in Cranium ticks.
 const REQUEST_TTL: u64 = 12 * TICKS_PER_SECOND;
 
+/// Forget what is dead.
+///
+/// A contact is keyed by entity and kept for `CONTACT_TTL` - fifteen seconds - which is right
+/// for a report that could be wrong: an enemy seen a while ago has moved on. It is wrong for a
+/// report that cannot be wrong any more. `combat::remove_dead` despawns a dead agent, but its
+/// key stays in every memory that heard about it until the TTL runs out, and everything that
+/// reads `contacts` goes on treating a corpse as a live enemy: the context fetcher hands it out
+/// as a target, the cover and advance Considerations score cells against it, the threat field
+/// prices routes around where it fell. In the round-1 log of run 12648430 the red pointman is
+/// killed at t1082 and the blue pointman is still walking
+/// `advance_handler: ... advancing on <him>` at t1580 - half a minute of a squad shuffling from
+/// cell to cell around the place a dead man fell while the enemy that is actually coming walks
+/// in on them from the other side.
+///
+/// So a key that names an entity the world no longer has is struck out on the tick it goes:
+/// from the squad memories (which the squad reads through) and from the private ones (a private
+/// sighting wins over the squad's copy in `remembered`, so forgetting only the squad's would not
+/// be enough). Friendlies are swept the same way - a dead mate is not a mate to form a pair with
+/// or to count in the odds. The sweep is single digits of keys per memory at the size of a demo
+/// squad, so it runs every tick and carries no timer.
+pub fn forget_the_dead(
+    mut hive: ResMut<TeamHive>,
+    memories: Query<&MemoryComponent>,
+    agents: Query<(), With<crate::agents::Agent>>,
+) {
+    for memory in memories.iter() {
+        sweep_the_dead(&memory.0, &agents);
+    }
+
+    for squad in hive.teams.values() {
+        sweep_the_dead(squad, &agents);
+    }
+}
+
+/// Forgets every contact key in one memory that names an entity the world no longer has.
+fn sweep_the_dead(memory: &Memory, agents: &Query<(), With<crate::agents::Agent>>) {
+    let gone: Vec<ReflectMapKey> = memory
+        .keys::<ContactSlot>()
+        .into_iter()
+        .filter(|key| {
+            let enemy = key_entity(key.as_ref()).or_else(|| key_friend_entity(key.as_ref()));
+
+            match enemy {
+                Some(entity) => agents.get(entity).is_err(),
+                // Not a contact key at all: `ContactSlot` is a slot, not a family, and anything
+                // else filed under it is none of this sweep's business.
+                None => false,
+            }
+        })
+        .collect();
+
+    for key in gone {
+        debug!("forget: {} is dead", key);
+
+        memory.forget::<ContactSlot>(key);
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

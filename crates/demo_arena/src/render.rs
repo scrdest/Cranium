@@ -123,8 +123,9 @@ pub fn sync_agent_transforms(
 /// 
 /// Not a gizmo: a gizmo draws an outline, and what has to be legible here is the *area* an agent
 /// can see - including when that area is empty. A blended mesh reads as a cone of light in the
-/// dark, and because it is built from `vision::cone_polygon` it is the same shape `vision::sees`
-/// tests against, so the picture cannot tell a different story from the AI.
+/// dark, and because it is built from `vision::visible_polygon` - the same opening and the same
+/// range `vision::sees` tests against - the picture cannot tell a different story from the AI.
+/// A body the drawn cone clips counts as seen on the strength of the part inside it.
 #[derive(Component, Debug)]
 pub struct ViewCone {
     /// The agent this cone belongs to. A separate entity rather than a child, so a round reset

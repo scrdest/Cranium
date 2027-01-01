@@ -27,6 +27,7 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! start identically. The arena, the spawns and the dice are reproducible; the fight is not.
 
 mod agents;
+mod annotate;
 mod brain;
 mod combat;
 mod cover;
@@ -164,6 +165,9 @@ fn main() {
     .init_resource::<hive::TeamHive>()
     .init_resource::<combat::Tracers>()
     .init_resource::<brain::TurnIdentity>()
+    .init_resource::<brain::SliceIdentity>()
+    .init_resource::<brain::SearchIdentity>()
+    .init_resource::<brain::AdvanceIdentity>()
     .init_resource::<brain::LastPicks>()
     .init_resource::<brain::FlankIntel>()
     .init_resource::<threat::Threat>()
@@ -252,6 +256,9 @@ fn main() {
                 movement::plan_wander_routes.run_if(resource_exists::<grid::Arena>),
                 movement::plan_cruise_routes.run_if(resource_exists::<grid::Arena>),
             ),
+            // An agent that can already shoot the target it picked stops walking first: a moving
+            // shooter lands about one shot in six, and the walk was planned before the contact.
+            combat::stop_to_shoot.run_if(resource_exists::<grid::Arena>),
             // Who stands where, then who may step: the snapshot has to be older than the step it
             // guards, or two agents entering the same cell would both find it free.
             movement::note_occupancy,
@@ -260,6 +267,9 @@ fn main() {
             movement::report_facing,
             combat::settle_jitter,
             brain::face_targets,
+            // Slicing the pie: an agent that picked Slice and has stopped at its corner gets a
+            // LookAt down the side it cannot see, which `face_look_at` below turns into a turn.
+            movement::slice_the_pie.run_if(resource_exists::<grid::Arena>),
             // After the resolution of the intent and after the step: this is what turns an agent
             // away from its walk and back onto the point it is watching.
             movement::face_look_at,
@@ -270,6 +280,8 @@ fn main() {
             (combat::resolve_shots, combat::remove_dead, combat::check_round_end)
                 .chain()
                 .run_if(resource_exists::<grid::Arena>),
+            // After the despawn: a dead enemy is not a contact to keep for fifteen seconds.
+            hive::forget_the_dead,
         )
             .chain()
             // The gate belongs on the set, not only on the systems inside it. Half of these take
@@ -290,6 +302,7 @@ fn main() {
 
     brain::register(&mut app);
     combat::register(&mut app);
+    annotate::register(&mut app);
 
     app.run();
 }

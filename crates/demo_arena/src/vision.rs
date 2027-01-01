@@ -9,12 +9,16 @@ You can obtain one at https://mozilla.org/MPL/2.0/.
 //! Visibility is answered in three passes, cheapest first, because every agent asks about every
 //! enemy it knows of and the answer is mostly "no":
 //!
-//! 1. super-broad - is the target in the right half plane, and inside the radius? Two dot products.
-//! 2. broad - is it inside the cone polygon at all? One point-in-polygon test.
+//! 1. super-broad - is the target in front of the agent, and inside the radius? Two dot products.
+//! 2. broad - does the target's *square* reach into the opening and the range? A closed-form test
+//!    on the wedge and the circle.
 //! 3. narrow - does the line between the two cells arrive unbroken? One DDA, cell by cell.
 //!
-//! The polygon is the interesting part: the same shape answers the test and is drawn as the shadow
-//! in `render`, so what an agent can see and what the player is shown cannot drift apart.
+//! The square is the interesting part: an agent is a body in a cell, not a point at its centre, and
+//! a test of the centre makes the rim of the cone a coin flip - a man standing at forty-five
+//! degrees is exactly half in view, and whether he counted came down to rounding. Any part of the
+//! square inside the opening counts as in view, which is what a person watching the drawn cone
+//! expects, and the same shape is drawn as the shadow in `render`.
 
 use bevy::prelude::*;
 
@@ -176,28 +180,10 @@ pub fn unwatched_ground(
     total / (rays as f32 * RANGE as f32)
 }
 
-/// The view cone as a polygon in cell space, apex at the origin, pointing along +x.
-///
-/// A fan of edges rather than a triangle: the opening is a parameter, and a wide cone needs a
-/// rounder arc to stay a cone instead of becoming a wedge.
-pub fn cone_polygon() -> Vec<Vec2> {
-    let mut polygon = Vec::with_capacity(ARC_SEGMENTS + 2);
-
-    polygon.push(Vec2::ZERO);
-
-    for segment in 0..=ARC_SEGMENTS {
-        let opening = -HALF_ANGLE + 2. * HALF_ANGLE * segment as f32 / ARC_SEGMENTS as f32;
-
-        polygon.push(Vec2::new(opening.cos(), opening.sin()) * RANGE as f32);
-    }
-
-    polygon
-}
-
 /// The part of the cone that is actually visible, as a fan in cell space, already turned to face
 /// the way the agent is looking (so it can be drawn without rotating anything).
 ///
-/// The same opening as `cone_polygon`, but each edge stops at the first wall it meets. This is
+/// The same opening as the visibility test, but each edge stops at the first wall it meets. This is
 /// the drawn shape, not the tested one: the test is three passes over the nominal cone, and the
 /// drawing only has to show the result. Marching a fine step is fine here precisely because
 /// nothing depends on it - the answer the AI acts on comes from the exact traversal in `Arena`.
@@ -264,6 +250,24 @@ pub fn sees_avoiding(
         return true;
     }
 
+    // The cone first, then the masonry: something solid between the two cells ends it,
+    // whatever the angle said.
+    in_cone(eye, facing, target) && arena.line_of_sight(eye, target, blocked)
+}
+
+/// Whether `target` lies inside the view cone of `eye` looking `facing`, walls aside.
+///
+/// The cone and nothing else: the arc, the wedge, the half-a-body slack (`square_in_cone`).
+/// What a wall between the two does to that is [`sees`]'s question, and the two are asked
+/// separately because they mean different things: what a heading *covers* is the cone, what an
+/// agent actually *sees* is the cone minus the masonry. "Where would I be looking at him" - the
+/// question a turn towards a remembered enemy asks - is the first; the second answers "can I see
+/// him" and needs the line of sight.
+pub fn in_cone(eye: (i32, i32), facing: Dir, target: (i32, i32)) -> bool {
+    if eye == target {
+        return true;
+    }
+
     // World-space offset to the target, so all of the geometry below uses one convention.
     let offset = Vec2::new((target.0 - eye.0) as f32, (eye.1 - target.1) as f32);
 
@@ -272,44 +276,74 @@ pub fn sees_avoiding(
         return false;
     }
 
-    if offset.length_squared() > (RANGE * RANGE) as f32 {
+    // Half a diagonal of slack: the range is the arc, and a body whose centre is just outside it
+    // can still have a corner inside - `square_in_cone` decides that exactly.
+    let reach = RANGE as f32 + 0.71;
+
+    if offset.length_squared() > reach * reach {
         return false;
     }
 
-    // Broad: rotate the target into the cone frame rather than rotating the polygon eleven times.
+    // Broad: turn the target's square into the cone's own frame - the agent's frame - and ask
+    // whether any of that square is inside it.
     let (sin, cos) = (-angle(facing)).sin_cos();
     let local = Vec2::new(offset.x * cos - offset.y * sin, offset.x * sin + offset.y * cos);
 
-    // A hair inside the polygon: the arc is a chord approximation, and a target exactly at the
-    // rim straight ahead is in range rather than a coin flip on which side of a chord it fell.
-    if !point_in_polygon(&cone_polygon(), local * 0.999) {
+    square_in_cone(local)
+}
+
+/// Whether any of the cell centred on `local` lies inside the cone: apex at the origin, opening
+/// along +x, half-opening [`HALF_ANGLE`], reaching [`RANGE`] cells.
+///
+/// The cell is its square, not its centre point. A point test on a body makes the rim of the cone
+/// a rounding question: a target at forty-five degrees is half inside the opening, and whether the
+/// demo showed him as seen came down to a hair of floating point. So the question asked here is
+/// "is any part of that square in view", which is what the drawn cone shows and what a person
+/// watching it expects.
+///
+/// Closed form rather than a polygon overlap: the opening is the wedge `|y| <= x` and the range is
+/// a circle around the apex, and both are easy to answer for an axis-aligned square - the turn
+/// into the cone's frame is a quarter turn, so the square stays axis-aligned.
+pub fn square_in_cone(local: Vec2) -> bool {
+    let (x0, x1) = (local.x - 0.5, local.x + 0.5);
+    let (y0, y1) = (local.y - 0.5, local.y + 0.5);
+
+    // How far the square is off the axis, and so how far out along it the square has to reach to
+    // touch the wedge at all: the deepest point of the wedge inside the square is `x1 - off_axis`
+    // cells' worth.
+    let off_axis = if y0 > 0. {
+        y0
+    } else if y1 < 0. {
+        -y1
+    } else {
+        0.
+    };
+
+    // Touching the rim with a corner is not being in the cone; a sliver of the square is.
+    if x1 - off_axis <= 0. {
         return false;
     }
 
-    // Narrow: something solid between the two cells ends it, whatever the angle said.
-    arena.line_of_sight(eye, target, blocked)
-}
+    // And the range: the nearest point of the square to the apex is the nearest the arc gets to
+    // it, so a body reaching over the drawn arc is in range on the strength of the part that is
+    // not.
+    let dx = if x0 > 0. {
+        x0
+    } else if x1 < 0. {
+        -x1
+    } else {
+        0.
+    };
 
-/// The standing point-in-polygon test: count the edges a ray rightwards from `point` crosses.
-fn point_in_polygon(polygon: &[Vec2], point: Vec2) -> bool {
-    let mut inside = false;
-    let mut previous = polygon.len() - 1;
+    let dy = if y0 > 0. {
+        y0
+    } else if y1 < 0. {
+        -y1
+    } else {
+        0.
+    };
 
-    for current in 0..polygon.len() {
-        let (a, b) = (polygon[current], polygon[previous]);
-
-        if (a.y > point.y) != (b.y > point.y) {
-            let t = (point.y - a.y) / (b.y - a.y);
-
-            if point.x < a.x + t * (b.x - a.x) {
-                inside = !inside;
-            }
-        }
-
-        previous = current;
-    }
-
-    inside
+    dx * dx + dy * dy <= (RANGE as f32) * (RANGE as f32)
 }
 
 #[cfg(test)]
@@ -338,12 +372,53 @@ mod test {
         assert!(!sees(&arena, (10, 10), Dir::East, (12, 14)));
     }
 
+    /// A body half inside the opening is inside the opening. The point test this replaced made
+    /// the rim of the cone a rounding question - a target at forty-five degrees is exactly half
+    /// in view, and whether the demo showed it as seen came down to a hair of floating point.
+    #[test]
+    fn a_body_on_the_rim_of_the_cone_is_seen() {
+        let arena = open_arena();
+
+        // Straight down the diagonal edge: half the square is inside the opening.
+        assert!(sees(&arena, (10, 10), Dir::East, (14, 14)));
+
+        // The next cell out only touches the rim with a corner: not in the cone.
+        assert!(!sees(&arena, (10, 10), Dir::East, (14, 15)));
+    }
+
+    /// And a body whose centre is past the arc but whose square reaches back inside it.
+    #[test]
+    fn a_body_reaching_back_into_range_is_in_range() {
+        let arena = open_arena();
+
+        // Centre 16.3 cells out, near corner 15.6.
+        assert!(sees(&arena, (2, 2), Dir::East, (14, 13)));
+
+        // A cell further: nothing of it is within the arc.
+        assert!(!sees(&arena, (2, 2), Dir::East, (15, 14)));
+    }
+
     #[test]
     fn a_wall_in_the_way_ends_it() {
         let mut arena = open_arena();
         arena.set_wall(12, 10);
 
         assert!(!sees(&arena, (10, 10), Dir::East, (14, 10)));
+    }
+
+    /// A wall takes the cell out of what the agent sees, not out of what the heading covers.
+    /// The two are separate questions on purpose: an agent turning towards an enemy it
+    /// remembers behind a wall is asking the second one.
+    #[test]
+    fn a_wall_does_not_take_a_cell_out_of_the_cone() {
+        let mut arena = open_arena();
+        arena.set_wall(12, 10);
+
+        assert!(in_cone((10, 10), Dir::East, (14, 10)));
+        assert!(!sees(&arena, (10, 10), Dir::East, (14, 10)));
+
+        // And the cone's own rule is unchanged: behind the agent is still outside it.
+        assert!(!in_cone((10, 10), Dir::East, (6, 10)));
     }
 
     #[test]

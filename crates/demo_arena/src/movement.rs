@@ -426,6 +426,38 @@ fn clash_report(
     format!("\n{}\n", lines.join("\n"))
 }
 
+/// A route to `goal`, or to the cell beside it when somebody is standing on it.
+///
+/// Agents do not share a square, so a goal somebody is standing on is a goal nobody else can walk
+/// to: `route` treats an occupied cell as impassable, the goal included, and answers `None` with
+/// nothing to say about it. The consequence was not a single failed walk - a pick's handler
+/// re-asserts its intent every tick, so an agent whose chosen cell was a friend's feet asked for
+/// the same impossible path every tick until the next decision, and the next decision scored the
+/// same cell best again and asked for it again. On screen: an agent picking Search (or Advance,
+/// or TakeCover) in the middle of a fight and not moving at all.
+///
+/// So the walk is to the cell beside the goal instead, which on a grid is what arriving means.
+/// An empty route is returned when this agent is already standing there - the caller's own
+/// arrival rule takes it from there.
+fn route_beside(
+    arena: &Arena,
+    from: (i32, i32),
+    goal: (i32, i32),
+    blocked: &[(i32, i32)],
+    extra: &[u32],
+) -> Option<Vec<(i32, i32)>> {
+    let goal = match blocked.contains(&goal) {
+        true => approach_cell(arena, goal, blocked)?,
+        false => goal,
+    };
+
+    if goal == from {
+        return Some(Vec::new());
+    }
+
+    arena.route(from, goal, blocked, extra)
+}
+
 /// The nearest free cell from which to engage something standing on `target`.
 /// 
 /// Rings outward from the target so "closer" wins over "anywhere that is not the target", and
@@ -507,7 +539,11 @@ pub fn plan_cover_routes(
             continue;
         }
 
-        match arena.route(here, step, &blocked, threat.for_team(team.0)) {
+        match route_beside(&arena, here, step, &blocked, threat.for_team(team.0)) {
+            Some(steps) if steps.is_empty() => {
+                // Already beside the cover cell: the walk is over before it starts.
+                if let Some(mut target) = commands.if_alive(entity) { target.remove::<SeekCover>(); }
+            }
             Some(steps) => {
                 debug!("plan_cover_routes: {entity:?} to {step:?} ({} steps)", steps.len());
                 if let Some(mut target) = commands.if_alive(entity) { target.insert(Route { steps, wait: 0 }); }
@@ -536,14 +572,30 @@ pub fn plan_advance_routes(
     advancers: Query<(Entity, &Position, &crate::brain::AdvanceTo, &crate::agents::Team), Without<Route>>,
     others: Query<(Entity, &Position), With<Agent>>,
     threat: Res<crate::threat::Threat>,
+    mut histories: Query<&mut cranium_core::hysteresis::ActionHistory>,
+    search_id: Res<crate::brain::SearchIdentity>,
+    advance_id: Res<crate::brain::AdvanceIdentity>,
 ) {
     for (entity, position, intent, team) in advancers.iter() {
         let here = position.cell();
         let step = intent.cell;
 
         if Arena::distance(here, step) <= 1 {
+            debug!("plan_advance_routes: {entity:?} already at {step:?} (from {here:?})");
+
             if let Some(mut target) = commands.if_alive(entity) {
                 target.remove::<crate::brain::AdvanceTo>();
+            }
+
+            // Arriving ends the Action that asked for this walk - Advance or Search, by id, not
+            // "whatever is running": a Turn or a Shoot picked on the way is the incumbent by now
+            // and is still in place, and closing that as succeeded would have the half-second
+            // after it refuse to turn again. Naming the walk also lets `cranium:recency_penalty`
+            // stop the same cell being handed out again on the very next decision.
+            if let Ok(mut history) = histories.get_mut(entity) {
+                for action in [search_id.0.as_ref(), advance_id.0.as_ref()].into_iter().flatten() {
+                    history.conclude_action(action, cranium_core::hysteresis::Outcome::Succeeded);
+                }
             }
 
             continue;
@@ -558,7 +610,7 @@ pub fn plan_advance_routes(
         // The charge is where the prices earn their keep: the shortest line is no longer the
         // cheapest one, so an assault route that would cross an enemy's sights pays for the
         // privilege and a route that hugs cover wins instead.
-        let route = arena.route(here, step, &blocked, threat.for_team(team.0));
+        let route = route_beside(&arena, here, step, &blocked, threat.for_team(team.0));
 
         // No path means no intent: leaving it in place would ask the same question every tick and
         // never get a different answer, so the agent re-decides instead of milling about.
@@ -567,6 +619,10 @@ pub fn plan_advance_routes(
         };
 
         match route {
+            Some(steps) if steps.is_empty() => {
+                // Beside the goal already: nothing left to walk.
+                target.remove::<crate::brain::AdvanceTo>();
+            }
             Some(steps) => {
                 debug!("plan_advance_routes: {entity:?} to {step:?} ({} steps)", steps.len());
 
@@ -577,6 +633,15 @@ pub fn plan_advance_routes(
                 debug!("plan_advance_routes: no path for {entity:?} to {step:?}");
 
                 target.remove::<crate::brain::AdvanceTo>();
+
+                // Failing to find a way there is the other way this walk ends, and it has to be
+                // said for the same reason arriving is: a Search that keeps its claim on a cell
+                // nobody can walk to would be committed to it forever (`arena::HoldGoal`).
+                if let Ok(mut history) = histories.get_mut(entity) {
+                    for action in [search_id.0.as_ref(), advance_id.0.as_ref()].into_iter().flatten() {
+                        history.conclude_action(action, cranium_core::hysteresis::Outcome::Failed);
+                    }
+                }
             }
         }
     }
@@ -593,10 +658,11 @@ pub fn plan_advance_routes(
 pub fn plan_cruise_routes(
     mut commands: Commands,
     arena: Res<Arena>,
-    cruisers: Query<(Entity, &Position, &crate::waypoints::CruiseTo), Without<Route>>,
+    cruisers: Query<(Entity, &Position, &crate::waypoints::CruiseTo, &crate::agents::Team), Without<Route>>,
     others: Query<(Entity, &Position), With<Agent>>,
+    threat: Res<crate::threat::Threat>,
 ) {
-    for (entity, position, intent) in cruisers.iter() {
+    for (entity, position, intent, team) in cruisers.iter() {
         let here = position.cell();
         let step = intent.cell;
 
@@ -611,7 +677,14 @@ pub fn plan_cruise_routes(
             .map(|(_, other_position)| other_position.cell())
             .collect();
 
-        match arena.path(here, step, &blocked) {
+        // Priced like every other walk: a sweep of the map is still a walk, and the way the sweep
+        // got there used to be the unweighted shortest path - straight through the ground the
+        // squad believes is held against it.
+        match route_beside(&arena, here, step, &blocked, threat.for_team(team.0)) {
+            Some(steps) if steps.is_empty() => {
+                // Standing on (or beside) the waypoint: the walk is over before it starts.
+                if let Some(mut target) = commands.if_alive(entity) { target.remove::<crate::waypoints::CruiseTo>(); }
+            }
             Some(steps) => {
                 debug!("plan_cruise_routes: {entity:?} {here:?} -> {step:?} ({} steps)", steps.len());
                 if let Some(mut target) = commands.if_alive(entity) { target.insert(Route { steps, wait: 0 }); }
@@ -637,6 +710,14 @@ const LOOK_PERIOD_TICKS: u64 = 16;
 /// Strictly greater than one: agents should not dither between two headings of similar worth,
 /// and a 40% gain in visible ground is a sightline worth having.
 const LOOK_IMPROVEMENT: f32 = 1.4;
+
+/// The absolute gain that also makes a turn worth it, in openness.
+///
+/// The ratio alone is a wall-stare in tight quarters: pressed against masonry the whole range of
+/// openings is small, so a heading twice as good as the one in use can still be a third of what a
+/// ratio demands - `0.22 -> 0.26` is a fifth more open and a fifth of nothing. A tenth of the range
+/// is a view worth turning for however cramped the room is.
+const LOOK_GAIN: f32 = 0.1;
 
 /// Stops standing agents from facing the wall they are hiding behind.
 ///
@@ -721,7 +802,14 @@ pub fn face_open_ground(
             .map(|(cell, other_facing, _, _)| (*cell, *other_facing))
             .collect();
 
-        let current = crate::vision::openness_avoiding(&arena, here, facing.0, &friends);
+        // Same rule as `best_heading`: only a mate close enough to be in the way cuts the cone.
+        let near: Vec<(i32, i32)> = friends
+            .iter()
+            .copied()
+            .filter(|cell| Arena::distance(here, *cell) <= MATE_BLOCK_RANGE)
+            .collect();
+
+        let current = crate::vision::openness_avoiding(&arena, here, facing.0, &near);
 
         // Logged *before* the freshness gate, because the gate is exactly what hides the stuck
         // agents from this reflex: an agent that reached here is standing with no route, and the
@@ -795,7 +883,7 @@ pub fn face_open_ground(
             })
             .unwrap_or_default();
 
-        let Some((best, threat, best_score)) =
+        let Some((best, threat, best_score, novel)) =
             best_heading(&arena, here, facing.0, &known, &friends, &watchers)
         else {
             continue;
@@ -803,8 +891,15 @@ pub fn face_open_ground(
 
         // The 40% rule is for widening the cone, not for facing a threat: an agent that can see a
         // known enemy from a heading it is not using - or can watch the flank of the wall hiding
-        // it - should take that heading even if the view is narrower.
-        if threat == 0 && current > 0. && best_score < current * LOOK_IMPROVEMENT {
+        // it - should take that heading even if the view is narrower. And a turn that opens up a
+        // tenth of the range outright is worth it even when it is not 40% more than a view that
+        // was nearly nothing.
+        if threat == 0
+            && !novel
+            && current > 0.
+            && best_score < current * LOOK_IMPROVEMENT
+            && best_score < current + LOOK_GAIN
+        {
             debug!(
                 "look-skip t{} slot {} at {:?}: looking {:?} {:.2}, widest {:?} {:.2} is not {:.2}x better",
                 now,
@@ -882,13 +977,117 @@ pub fn face_open_ground(
 const LEAN_MARGIN: f32 = 0.05;
 
 /// How much of the widest heading's reach a heading has to keep before the lean is allowed to
-/// prefer it. Half: a heading down a corridor or round the end of a wall is still a side worth
-/// watching, a heading into the wall an enemy is hiding behind is not.
-const CLEAR_SHARE: f32 = 0.5;
+/// prefer it.
+///
+/// Three fifths. Half was too kind: a heading at half the reach of the widest one is a face
+/// mostly full of masonry, and an agent that turned to watch the "flank" of the wall its enemy
+/// was behind spent seconds staring at that wall with a perfectly good view open to its side -
+/// which is what anyone watching the arena sees as the wall-stare, whatever the reasoning. A
+/// view down the end of a wall, or down a corridor, still passes; the wall face does not.
+const CLEAR_SHARE: f32 = 0.6;
 
 /// The lean of a heading that is pressed against a blocker, i.e. never a reason to turn. Any
 /// finite negative number works; it has to be a number, because the comparisons subtract it.
 const NO_LEAN: f32 = -1e9;
+
+/// How much more squarely a heading has to point at the enemies it can see before that beats the
+/// one it is fighting for.
+///
+/// Two headings can both hold the same enemy now that a body half in the cone counts as in view,
+/// and between those the one with him dead ahead is the one that can shoot him.
+const AIM_MARGIN: f32 = 0.05;
+
+/// How much narrower a heading may be before no amount of novelty saves it.
+///
+/// The unwatched-ground term is a tie-break between views of similar width; it was never meant
+/// to hold an agent on a cone twice as narrow as the one next door, which is what comparing it
+/// ahead of openness did - a heading into a corner covers little ground and little of it is held
+/// by a mate, so it "wins" on novelty and the agent stands there facing masonry while a view
+/// half as blind again opens to its side. Fifteen percent of the range is the width of view a
+/// heading has to give up before it is not a candidate at all.
+const OPEN_MARGIN: f32 = 0.15;
+
+/// How close a squad-mate has to be to count as blocking the view rather than merely standing in
+/// it.
+///
+/// Three cells: the man at your shoulder, and the one a stride ahead. Further than that he is a
+/// figure on the floor, not a wall, and a heading that runs over him is still a view.
+const MATE_BLOCK_RANGE: i32 = 3;
+
+/// How much more of the *unwatched* ground a heading has to offer before the novel-view term
+/// prefers it.
+///
+/// A tie-break, and it has to stay one: at two percent any sliver of extra floor decided the
+/// heading, and agents went for broad coverage at the cost of looking where the enemy was. Ten
+/// percent is a view nobody is already holding, not a rounding difference.
+const SHARE_MARGIN: f32 = 0.1;
+
+/// A heading, scored on everything the choice is made of, in the order the choice is made in.
+///
+/// Kept as a value rather than a chain of comparisons in a loop body: the ordering is the whole
+/// of the look reflex, and the margins - which are what stop it dithering - belong beside it.
+#[derive(Clone, Copy, PartialEq)]
+struct Heading {
+    /// Known enemies this cone actually holds.
+    seen: usize,
+    /// How squarely it holds them: the sum of the cosines of their bearings.
+    aim: f32,
+    /// Hidden enemies this heading is side-on to.
+    flank: usize,
+    /// The side of the wall the hidden enemy is nearer to.
+    lean: f32,
+    /// Ground nobody else has in his cone.
+    share: f32,
+    /// Open air, for two headings that are worth the same.
+    open: f32,
+    /// Whether this heading is a view at all (at least `CLEAR_SHARE` of the widest one).
+    clear: bool,
+}
+
+impl Heading {
+    /// Whether this heading is worth turning to over `other`. A heading that ties stays put.
+    fn better_than(&self, other: &Heading) -> bool {
+        if self.seen != other.seen {
+            return self.seen > other.seen;
+        }
+
+        if (self.aim - other.aim).abs() > AIM_MARGIN {
+            return self.aim > other.aim;
+        }
+
+        if self.flank != other.flank {
+            return self.flank > other.flank;
+        }
+
+        if (self.lean - other.lean).abs() > LEAN_MARGIN {
+            return self.lean > other.lean;
+        }
+
+        // Novelty before width, but only between views: of two headings that are both real
+        // views (each at least three fifths of the widest), the one holding ground no mate is
+        // already watching is the one worth turning to. This is the whole of the fan-out rule -
+        // two men at the same corner should not both stand behind the same cone - and comparing
+        // width first killed it: two agents a cell apart almost always agree on the widest
+        // heading, so the second one copied the first one's cone and the flank stayed blind.
+        // A heading that is not a view is never preferred for novelty, which is what the width
+        // rule was guarding against.
+        if self.clear && other.clear && (self.share - other.share).abs() > SHARE_MARGIN {
+            return self.share > other.share;
+        }
+
+        // Otherwise: width before novelty. A materially narrower view is not worth having
+        // however unwatched it is.
+        if (self.open - other.open).abs() > OPEN_MARGIN {
+            return self.open > other.open;
+        }
+
+        if (self.share - other.share).abs() > SHARE_MARGIN {
+            return self.share > other.share;
+        }
+
+        self.open > other.open
+    }
+}
 
 pub(crate) fn best_heading(
     arena: &Arena,
@@ -897,15 +1096,32 @@ pub(crate) fn best_heading(
     known: &[(i32, i32)],
     friends: &[(i32, i32)],
     watchers: &[((i32, i32), Dir)],
-) -> Option<(Dir, usize, f32)> {
+) -> Option<(Dir, usize, f32, bool)> {
     // What this heading can actually see, and that includes not seeing *through* a squad-mate:
     // an enemy behind a friend is not a target this cone can shoot, so a heading that only holds
     // him through the friend's back must not outscore one that really has him.
-    let coverage = |dir: Dir| {
-        known
-            .iter()
-            .filter(|cell| crate::vision::sees_avoiding(arena, here, dir, **cell, friends))
-            .count()
+    let coverage = |dir: Dir| -> (usize, f32) {
+        let mut count = 0;
+        let mut aim = 0.;
+
+        let (step_x, step_y) = dir.step();
+
+        for cell in known {
+            if !crate::vision::sees_avoiding(arena, here, dir, *cell, friends) {
+                continue;
+            }
+
+            count += 1;
+
+            // How dead ahead he is: the cosine of his bearing. A body half in the cone is in
+            // view, but a cone with him down the middle is the one that can shoot him.
+            let (dx, dy) = ((cell.0 - here.0) as f32, (cell.1 - here.1) as f32);
+            let reach = (dx * dx + dy * dy).sqrt().max(1.);
+
+            aim += (step_x as f32 * dx + step_y as f32 * dy) / reach;
+        }
+
+        (count, aim)
     };
 
     // The ones behind masonry: visible from no heading, so what has to be watched is the way
@@ -916,10 +1132,38 @@ pub(crate) fn best_heading(
         .filter(|cell| !arena.has_line_of_sight(here, *cell))
         .collect();
 
+    // A mate in the way is an obstruction; a mate across the room is scenery. The ray-march in
+    // `openness_avoiding` stops at a friendly cell however far along the ray it is, so a squad
+    // mate standing eight cells down the corridor used to close that whole heading off - and an
+    // agent would stand facing a corner rather than the open ground its own friend happened to
+    // be standing on, which is the wall-stare with a witness. Only mates close enough to be in
+    // front of the agent count here; the visibility test above still sees every friend, because
+    // a far one really does stand between a shooter and his target.
+    let near: Vec<(i32, i32)> = friends
+        .iter()
+        .copied()
+        .filter(|cell| Arena::distance(here, *cell) <= MATE_BLOCK_RANGE)
+        .collect();
+
+    let openness = |dir: Dir| crate::vision::openness_avoiding(arena, here, dir, &near);
+    let widest = Dir::ALL.iter().map(|dir| openness(*dir)).fold(openness(facing), f32::max);
+
+    // Is this heading a view at all, or a face full of masonry?
+    let clear = |dir: Dir| openness(dir) >= widest * CLEAR_SHARE;
+
     // How many known enemies are hidden behind masonry that is side-on to this heading. Zero for
     // the direction they lie in (that is a face full of wall) and for the one opposite it (that
-    // is looking away).
+    // is looking away) - and zero too for a heading that is not a view to begin with. That last
+    // gate is the whole wall-stare: `flank` is compared *before* openness, so without it a
+    // heading at a third of the widest view outranked the open ground beside it just for being
+    // side-on to the wall the enemy was behind, and the agent stood there watching masonry for
+    // seconds. The flank rule picks which side of a wall to watch; it is not a reason to watch
+    // the wall.
     let flank = |dir: Dir| {
+        if !clear(dir) {
+            return 0;
+        }
+
         hidden
             .iter()
             .filter(|cell| {
@@ -941,19 +1185,17 @@ pub(crate) fn best_heading(
     // It is a bias between *open* sides and nothing more. A hidden enemy pulls the cosine towards
     // the wall he is behind - which is the heading straight into that wall - and with two enemies
     // hidden on different bearings the flank counts tie at one apiece, so an ungated lean wins on
-    // the wall face in front of the agent. A heading whose cone gets less than half the reach of
+    // the wall face in front of the agent. A heading whose cone keeps less than three fifths of
     // the widest one available is not a candidate for the lean at all: it is not a view.
-    let openness = |dir: Dir| crate::vision::openness_avoiding(arena, here, dir, friends);
-    let widest = Dir::ALL.iter().map(|dir| openness(*dir)).fold(openness(facing), f32::max);
-
+    //
     // And the tie-break: of two headings that are worth the same, take the one whose view is
     // the squad's, not a second copy of a mate's cone. This is the whole of the formation rule -
     // nothing assigns sectors, the ground a mate already has in his cone simply is not worth
     // turning for.
-    let share = |dir: Dir| crate::vision::unwatched_ground(arena, here, dir, friends, watchers);
+    let share = |dir: Dir| crate::vision::unwatched_ground(arena, here, dir, &near, watchers);
 
     let lean = |dir: Dir| -> f32 {
-        if openness(dir) < widest * CLEAR_SHARE {
+        if !clear(dir) {
             return NO_LEAN;
         }
 
@@ -970,40 +1212,32 @@ pub(crate) fn best_heading(
             .sum()
     };
 
+    let score_of = |dir: Dir| -> Heading {
+        let (seen, aim) = coverage(dir);
+
+        Heading {
+            seen,
+            aim,
+            flank: flank(dir),
+            lean: lean(dir),
+            share: share(dir),
+            open: openness(dir),
+            clear: clear(dir),
+        }
+    };
+
+    // More known enemies in the cone wins outright; then the one with them most squarely in it;
+    // then more hidden ones faced side-on; then the flank on the hidden enemy's own side; then
+    // ground a mate is not already watching; and only then raw open air. A heading that ties the
+    // current one stays put.
     let mut best = facing;
-    let mut best_seen = coverage(facing);
-    let mut best_flank = flank(facing);
-    let mut best_lean = lean(facing);
-    let mut best_score = openness(facing);
-    let mut best_share = share(facing);
+    let mut best_score = score_of(facing);
 
     for dir in Dir::ALL {
-        let seen = coverage(dir);
-        let around = flank(dir);
-        let leaning = lean(dir);
-        let score = openness(dir);
-        let spreading = share(dir);
+        let candidate = score_of(dir);
 
-        // More known enemies in the cone wins outright; then more hidden ones faced side-on;
-        // then the flank on the hidden enemy's own side; then the ground a mate is not already
-        // watching; and only then raw open air, for two headings that see the same new ground.
-        // A heading that ties the current one stays put.
-        let better = seen > best_seen
-            || (seen == best_seen
-                && (around > best_flank
-                    || (around == best_flank
-                        && (leaning > best_lean + LEAN_MARGIN
-                            || ((leaning - best_lean).abs() <= LEAN_MARGIN
-                                && (spreading > best_share + 0.02
-                                    || ((spreading - best_share).abs() <= 0.02
-                                        && score > best_score)))))));
-
-        if better {
-            best_seen = seen;
-            best_flank = around;
-            best_lean = leaning;
-            best_score = score;
-            best_share = spreading;
+        if candidate.better_than(&best_score) {
+            best_score = candidate;
             best = dir;
         }
     }
@@ -1011,7 +1245,131 @@ pub(crate) fn best_heading(
     // The threat weight is both terms together: a heading chosen for the flank of a wall is a
     // threat turn as much as one chosen because it can see the enemy, and the caller's
     // improvement rule must not overrule it for being a narrower view.
-    (best != facing).then_some((best, best_seen + best_flank, best_score))
+    //
+    // The last flag says the same for the squad's coverage: a turn taken because the ground this
+    // heading holds is already in a mate's cone, and the alternative is ground nobody is watching
+    // yet, is worth making even though the new view is no wider than the old one. Without it the
+    // caller's "only turn for a wider view" rule quietly undoes every fan-out the ordering above
+    // decides - the first man keeps the widest cone and the second one turns back to match it.
+    let novel = best_score.clear
+        && best_score.share > score_of(facing).share + SHARE_MARGIN;
+
+    (best != facing).then_some((best, best_score.seen + best_score.flank, best_score.open, novel))
+}
+
+/// How long a slice holds the heading it turned to look with.
+///
+/// A little over half a second: long enough to take in what the cone found and to be seen doing it,
+/// short enough that an agent which has nothing more to slice is not left staring.
+const SLICE_PIE_TICKS: u64 = 40;
+
+/// The open side of this cell that the agent is not watching, as a cell to put its nose on.
+///
+/// For each direction with open ground, the neighbour is checked against the current cone - a side
+/// already in view is not blind - and of the blind ones the widest is chosen, looking as far down
+/// it as there is space. `None` when every open side is already in the cone: there is nothing to
+/// slice.
+pub(crate) fn unwatched_side(arena: &Arena, here: (i32, i32), facing: Dir) -> Option<(i32, i32)> {
+    let mut best: Option<(f32, (i32, i32))> = None;
+
+    for dir in Dir::ALL {
+        let (step_x, step_y) = dir.step();
+        let next = (here.0 + step_x, here.1 + step_y);
+
+        if !arena.is_free(next.0, next.1) {
+            continue;
+        }
+
+        if crate::vision::sees(arena, here, facing, next) {
+            continue;
+        }
+
+        let mut peek = next;
+
+        for reach in 2..=4 {
+            let cell = (here.0 + step_x * reach, here.1 + step_y * reach);
+
+            if !arena.is_free(cell.0, cell.1) {
+                break;
+            }
+
+            peek = cell;
+        }
+
+        let score = crate::vision::openness(arena, here, dir);
+
+        if best.is_none_or(|(widest, _)| score > widest) {
+            best = Some((score, peek));
+        }
+    }
+
+    best.map(|(_, peek)| peek)
+}
+
+/// Slices the pie: an agent that picked Slice and has arrived at its corner turns to look down the
+/// side of it that it cannot see.
+///
+/// The walking half of the pick is an `AdvanceTo`, which the router has already spent and dropped
+/// by the time this runs; what is left is the geometric question - which open side of this cell is
+/// outside my cone - asked while standing still, and answered with a `LookAt` like any other.
+/// Nothing counts turns or corners: the agent looked, the cone now holds that ground, and the next
+/// decision starts from what it can see.
+pub fn slice_the_pie(
+    arena: Res<Arena>,
+    clock: Res<CraniumClock>,
+    slice_id: Res<crate::brain::SliceIdentity>,
+    mut histories: Query<&mut cranium_core::hysteresis::ActionHistory>,
+    mut agents: Query<
+        (
+            Entity,
+            &Position,
+            &Facing,
+            &mut crate::brain::LookAt,
+            &crate::brain::SliceTo,
+            Option<&MemoryComponent>,
+        ),
+        (With<Agent>, Without<Route>),
+    >,
+) {
+    for (entity, position, facing, mut look, slice, memory) in agents.iter_mut() {
+        let here = position.cell();
+
+        // Still walking, or not at the corner yet: the turn is what happens on arrival.
+        if Arena::distance(here, slice.cell) > 1 {
+            continue;
+        }
+
+        // Arrival is the end of the Slice, whether or not there turns out to be anything to look
+        // at from here. The walk was the substance of the pick; closing it out on arrival - not
+        // on the turn, which is two ticks later and may never happen at all - is what makes
+        // `cranium:recency_penalty` bite: after this the same corner scores zero for the window,
+        // so the next decision has to find somewhere else to be. Without it the two ticks
+        // between arriving and turning are a window in which the pick is re-scored, still wins,
+        // and the agent sits at one corner being handed it again every decision. Same reasoning
+        // as `face_targets` and the end of a Turn.
+        if let (Some(slice), Ok(mut history)) = (slice_id.0.as_ref(), histories.get_mut(entity)) {
+            history.conclude_action(slice, cranium_core::hysteresis::Outcome::Succeeded);
+        }
+
+        // And the corner is filed as looked round, which is the other half of the hysteresis: the
+        // pick itself is penalised for the window, but the Action as a whole is what has to stop
+        // being chosen - every corner within reach has a blind side, so `arena::Slicing` would
+        // otherwise hand this agent the next one down the wall for as long as it stood there.
+        if let Some(memory) = memory {
+            crate::brain::remember_cleared(&memory.0, slice.cell, clock.tick());
+        }
+
+        if clock.tick() < look.until {
+            continue;
+        }
+
+        let Some(peek) = unwatched_side(&arena, here, facing.0) else {
+            continue;
+        };
+
+        look.cell = peek;
+        look.until = clock.tick() + SLICE_PIE_TICKS;
+    }
 }
 
 /// Keeps the nose on a chosen map point for as long as that intent holds.
@@ -1159,6 +1517,9 @@ pub fn report_facing(
             .and_then(|intent| targets.get(intent.0).ok())
             .map(|target| target.cell());
 
+        // Both sides of the comparison in the same units: `now` is the tick within the round,
+        // the intent's expiry is on the absolute clock. Comparing the two directly made every
+        // LookAt read as tracking for hundreds of ticks longer than it really was.
         match quarry {
             Some(cell) => debug!(
                 "face t{} slot {} at {:?}: looking {:?} (openness {:.2}, widest {:?} {:.2}), \
@@ -1172,8 +1533,8 @@ pub fn report_facing(
                 best.1,
                 route.is_some(),
                 turning,
-                (now < look.until).then_some(look.cell),
-                look.until,
+                (clock.tick() < look.until).then_some(look.cell),
+                look.until.saturating_sub(epoch.0),
                 mate,
                 point_man.is_some(),
                 cell,
@@ -1213,11 +1574,12 @@ pub fn plan_patrol_routes(
     arena: Res<Arena>,
     clock: Res<CraniumClock>,
     memories: Query<&MemoryComponent>,
-    walkers: Query<(Entity, &Position, &crate::brain::PatrolTo), Without<Route>>,
+    walkers: Query<(Entity, &Position, &crate::brain::PatrolTo, &crate::agents::Team), Without<Route>>,
     others: Query<(Entity, &Position), With<Agent>>,
     mut chaos: ResMut<crate::brain::SearchChaos>,
+    threat: Res<crate::threat::Threat>,
 ) {
-    for (entity, position, patrol) in walkers.iter() {
+    for (entity, position, patrol, team) in walkers.iter() {
         if let Some(mut target) = commands.if_alive(entity) { target.remove::<crate::brain::PatrolTo>(); }
 
         let Ok(memory) = memories.get(entity) else {
@@ -1263,7 +1625,9 @@ pub fn plan_patrol_routes(
             continue;
         }
 
-        if let Some(steps) = arena.path(here, destination, &blocked) {
+        // A search walks towards a report, not towards the enemy: the point is to look around the
+        // last known cell, not to arrive at it by the shortest, most exposed line.
+        if let Some(steps) = arena.route(here, destination, &blocked, threat.for_team(team.0)) {
             debug!("plan_patrol_routes: {entity:?} searching {destination:?} within {radius:.1} of a report {age:.1}s old");
             if let Some(mut target) = commands.if_alive(entity) { target.insert(Route { steps, wait: 0 }); }
         }
@@ -1284,10 +1648,11 @@ pub fn plan_wander_routes(
     mut commands: Commands,
     arena: Res<Arena>,
     mut chaos: ResMut<crate::brain::SearchChaos>,
-    walkers: Query<(Entity, &Position, &crate::brain::WanderTo), Without<Route>>,
+    walkers: Query<(Entity, &Position, &crate::brain::WanderTo, &crate::agents::Team), Without<Route>>,
     others: Query<(Entity, &Position), With<Agent>>,
+    threat: Res<crate::threat::Threat>,
 ) {
-    for (entity, position, _wander) in walkers.iter() {
+    for (entity, position, _wander, team) in walkers.iter() {
         if let Some(mut target) = commands.if_alive(entity) { target.remove::<crate::brain::WanderTo>(); }
 
         let blocked: Vec<(i32, i32)> = others
@@ -1320,7 +1685,7 @@ pub fn plan_wander_routes(
             continue;
         };
 
-        if let Some(steps) = arena.path(here, destination, &blocked) {
+        if let Some(steps) = arena.route(here, destination, &blocked, threat.for_team(team.0)) {
             debug!("plan_wander_routes: {entity:?} wandering to {destination:?}");
             if let Some(mut target) = commands.if_alive(entity) { target.insert(Route { steps, wait: 0 }); }
         }
@@ -1336,10 +1701,11 @@ pub fn plan_regroup_routes(
     arena: Res<Arena>,
     clock: Res<CraniumClock>,
     memories: Query<&MemoryComponent>,
-    walkers: Query<(Entity, &Position, &crate::brain::Regrouping), Without<Route>>,
+    walkers: Query<(Entity, &Position, &crate::brain::Regrouping, &crate::agents::Team), Without<Route>>,
     others: Query<(Entity, &Position), With<Agent>>,
+    threat: Res<crate::threat::Threat>,
 ) {
-    for (entity, position, _regrouping) in walkers.iter() {
+    for (entity, position, _regrouping, team) in walkers.iter() {
         if let Some(mut target) = commands.if_alive(entity) { target.remove::<crate::brain::Regrouping>(); }
 
         let Ok(memory) = memories.get(entity) else {
@@ -1367,7 +1733,7 @@ pub fn plan_regroup_routes(
             continue;
         }
 
-        if let Some(steps) = arena.path(here, destination, &blocked) {
+        if let Some(steps) = arena.route(here, destination, &blocked, threat.for_team(team.0)) {
             debug!("plan_regroup_routes: {entity:?} answering a call at {destination:?}");
             if let Some(mut target) = commands.if_alive(entity) { target.insert(Route { steps, wait: 0 }); }
         }
@@ -1413,7 +1779,7 @@ pub fn assert_no_stacking(
 
 #[cfg(test)]
 mod test {
-    use super::{best_heading, look_at_turn, stacked_pair};
+    use super::{best_heading, look_at_turn, route_beside, stacked_pair, unwatched_side, Heading};
     use crate::grid::{Arena, Dir};
 
     #[test]
@@ -1431,7 +1797,7 @@ mod test {
 
         let chosen = best_heading(&arena, (5, 6), Dir::North, &[(12, 6)], &[], &[]);
 
-        assert_eq!(chosen.map(|(dir, _, _)| dir), Some(Dir::East));
+        assert_eq!(chosen.map(|(dir, _, _, _)| dir), Some(Dir::East));
     }
 
     #[test]
@@ -1457,7 +1823,7 @@ mod test {
 
         let chosen = best_heading(&arena, (2, 10), Dir::West, &[], &[], &[]);
 
-        assert!(matches!(chosen.map(|(dir, _, _)| dir), Some(Dir::East | Dir::North | Dir::South)));
+        assert!(matches!(chosen.map(|(dir, _, _, _)| dir), Some(Dir::East | Dir::North | Dir::South)));
     }
 
     #[test]
@@ -1475,7 +1841,7 @@ mod test {
         // Enemy east of the wall, agent west of it, facing away down the open floor.
         let chosen = best_heading(&arena, (5, 6), Dir::West, &[(12, 6)], &[], &[]);
 
-        assert!(matches!(chosen.map(|(dir, _, _)| dir), Some(Dir::North | Dir::South)));
+        assert!(matches!(chosen.map(|(dir, _, _, _)| dir), Some(Dir::North | Dir::South)));
     }
 
     #[test]
@@ -1492,7 +1858,7 @@ mod test {
 
         let chosen = best_heading(&arena, (5, 10), Dir::West, &[(12, 5)], &[], &[]);
 
-        assert_eq!(chosen.map(|(dir, _, _)| dir), Some(Dir::North));
+        assert_eq!(chosen.map(|(dir, _, _, _)| dir), Some(Dir::North));
     }
 
     #[test]
@@ -1510,10 +1876,60 @@ mod test {
         let chosen = best_heading(&arena, (5, 10), Dir::West, &[(12, 2), (12, 10)], &[], &[]);
 
         assert_eq!(
-            chosen.map(|(dir, _, _)| dir),
+            chosen.map(|(dir, _, _, _)| dir),
             Some(Dir::North),
             "the lean chose a side that is looking at masonry: {chosen:?}"
         );
+    }
+
+    #[test]
+    fn a_goal_somebody_is_standing_on_is_walked_to_beside() {
+        // A goal that is occupied cannot be walked to - not by a detour, at all - and the walk is
+        // to the cell next to it instead. This is what keeps a pick whose cell is a friend's feet
+        // from being a pick that never moves.
+        let arena = Arena::new(21, 21);
+
+        let blocked = [(10, 10)];
+
+        let route = route_beside(&arena, (5, 10), (10, 10), &blocked, &[]).expect("a way there");
+
+        let last = route.last().copied().expect("a last step");
+
+        assert_eq!(Arena::distance(last, (10, 10)), 1, "ended at {last:?}");
+
+        // The route itself may not walk through the occupied cell either.
+        assert!(!route.contains(&(10, 10)));
+
+        // With the goal free the route ends on it, like any other walk.
+        let route = route_beside(&arena, (5, 10), (10, 10), &[], &[]).expect("a way there");
+
+        assert_eq!(route.last().copied(), Some((10, 10)));
+
+        // Already on the cell it would walk to instead: nothing to walk.
+        assert_eq!(route_beside(&arena, (9, 9), (10, 10), &blocked, &[]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_heading_that_has_him_squarely_in_view_beats_one_that_only_clips_him() {
+        // A body half in the cone counts as in view, so a target on a rim can be "seen" from
+        // two headings at once. Between those the one with him down the middle is the one that
+        // can shoot him; and the novel-view term is a tie-break, not a rival - a sliver of extra
+        // unwatched floor does not buy turning away from him.
+        let rim = Heading { seen: 1, aim: 0.3, flank: 0, lean: 0., share: 0.5, open: 0.5, clear: true };
+        let squarely = Heading { aim: 0.9, ..rim };
+
+        assert!(squarely.better_than(&rim));
+        assert!(!rim.better_than(&squarely));
+
+        // Same aim, a little more novel ground: not enough to turn for.
+        let sliver = Heading { share: 0.56, ..rim };
+
+        assert!(!sliver.better_than(&rim));
+
+        // A view nobody else is holding is worth turning for.
+        let new_ground = Heading { share: 0.75, ..rim };
+
+        assert!(new_ground.better_than(&rim));
     }
 
     #[test]
@@ -1528,9 +1944,36 @@ mod test {
         let chosen = best_heading(&arena, (10, 10), Dir::East, &[], &[], &watchers);
 
         assert!(
-            chosen.is_some_and(|(dir, _, _)| dir != Dir::East),
+            chosen.is_some_and(|(dir, _, _, _)| dir != Dir::East),
             "kept a duplicate of the mate's cone: {chosen:?}"
         );
+    }
+
+    #[test]
+    fn a_clear_view_nobody_is_watching_beats_the_widest_one_a_mate_already_holds() {
+        // The fan-out when the views are not the same width: between two real views, the one
+        // holding ground no mate is watching wins even though it is the narrower of the two.
+        // Comparing width first is what let the second man at a corner copy the first one's
+        // cone - from adjacent cells the widest heading is almost always the same one.
+        let base = Heading { seen: 0, aim: 0., flank: 0, lean: 0., share: 0.5, open: 0.5, clear: true };
+
+        let watched = Heading { share: 0.2, open: 0.8, ..base };
+        let fresh = Heading { share: 0.7, open: 0.55, ..base };
+
+        assert!(fresh.better_than(&watched));
+    }
+
+    #[test]
+    fn a_heading_that_is_not_a_view_is_not_preferred_for_novelty() {
+        // ...but the wall-stare guard holds: a heading under CLEAR_SHARE of the widest one is
+        // not a candidate for the novelty preference however unwatched it is.
+        let base = Heading { seen: 0, aim: 0., flank: 0, lean: 0., share: 0.5, open: 0.5, clear: true };
+
+        let corner = Heading { share: 0.9, open: 0.3, clear: false, ..base };
+        let widest = Heading { share: 0.1, open: 0.8, clear: true, ..base };
+
+        assert!(!corner.better_than(&widest));
+        assert!(widest.better_than(&corner));
     }
 
     #[test]
@@ -1543,7 +1986,7 @@ mod test {
         let chosen = best_heading(&arena, (10, 10), Dir::East, &[], &[(11, 10)], &[]);
 
         assert!(
-            chosen.is_some_and(|(dir, _, _)| dir != Dir::East),
+            chosen.is_some_and(|(dir, _, _, _)| dir != Dir::East),
             "the rear man kept aiming through his leader: {chosen:?}"
         );
     }
@@ -1557,9 +2000,9 @@ mod test {
         let through = best_heading(&arena, (10, 10), Dir::North, &[(16, 10)], &[(12, 10)], &[]);
         let clear = best_heading(&arena, (10, 10), Dir::North, &[(16, 10)], &[], &[]);
 
-        assert_eq!(clear.map(|(dir, _, _)| dir), Some(Dir::East));
+        assert_eq!(clear.map(|(dir, _, _, _)| dir), Some(Dir::East));
         assert!(
-            through.is_none_or(|(dir, _, _)| dir != Dir::East),
+            through.is_none_or(|(dir, _, _, _)| dir != Dir::East),
             "a friend's back counted as a view of the enemy: {through:?}"
         );
     }
@@ -1576,10 +2019,40 @@ mod test {
 
         let chosen = best_heading(&arena, (5, 6), Dir::West, &[(12, 6), (5, 12)], &[], &[]);
 
-        assert_eq!(chosen.map(|(dir, _, _)| dir), Some(Dir::South));
+        assert_eq!(chosen.map(|(dir, _, _, _)| dir), Some(Dir::South));
     }
 
-    use crate::brain::{backed_score, ward_score, SquadWatch};
+    use crate::brain::{backed_score, slicing_score, ward_score, SquadWatch};
+
+    #[test]
+    fn a_corner_with_nothing_blind_about_it_is_not_worth_slicing() {
+        let arena = Arena::new(21, 21);
+
+        // From (10, 10) facing east, the ground beside (11, 12) - south and out of the 90-degree
+        // east cone - is not in view from here: worth walking over to slice.
+        assert!(slicing_score(&arena, (10, 10), Dir::East, (11, 12)) > 0.);
+
+        // The cell it already stands on is not a corner to walk to.
+        assert_eq!(slicing_score(&arena, (10, 10), Dir::East, (10, 10)), 0.);
+    }
+
+    #[test]
+    fn the_pie_is_cut_down_the_side_not_in_view() {
+        // A corner: masonry north and west, open ground east (in view) and south (not). The turn
+        // goes south, as far down the lane as the reach allows.
+        let mut arena = Arena::new(21, 21);
+
+        arena.set_wall(10, 9);
+        arena.set_wall(9, 10);
+
+        assert_eq!(unwatched_side(&arena, (10, 10), Dir::East), Some((10, 14)));
+
+        // Facing south there is nothing blind left downhill of the cone: a corner with every
+        // open side in view has no pie to cut.
+        arena.set_wall(10, 11);
+
+        assert_eq!(unwatched_side(&arena, (10, 10), Dir::East), None);
+    }
 
     #[test]
     fn the_hold_is_worth_something_only_while_somebody_is_bounding() {

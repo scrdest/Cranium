@@ -23,7 +23,7 @@ use crate::IfAlive;
 use crate::RoundReset;
 
 pub(crate) const CONSIDERATION_CAN_SHOOT: &str = "arena::CanShoot";
-pub(crate) const CONSIDERATION_EXPOSURE: &str = "arena::Exposure";
+
 pub(crate) const ACTION_SHOOT: &str = "arena::Shoot";
 pub(crate) const ACTION_COVER: &str = "arena::TakeCover";
 
@@ -38,7 +38,6 @@ pub struct ShootAt(pub Entity);
 /// things that hurt.
 pub fn register(app: &mut App) -> &mut App {
     app.register_consideration(can_shoot, CONSIDERATION_CAN_SHOOT)
-        .register_consideration(exposure, CONSIDERATION_EXPOSURE)
         .register_action_handler(shoot_handler, ACTION_SHOOT)
 }
 /// How far a shot may deviate from the intended line, in radians, for an agent that has stood
@@ -164,18 +163,72 @@ mod test {
     }
 }
 
-/// How badly this agent wants cover: a quarter at full health, one at death's door.
+/// Stops to shoot.
 ///
-/// The floor is load-bearing. Considerations multiply, so an agent at full health scoring zero
-/// here would never take cover *at all* - and "walk to a defensible spot" is not a retreat, it is
-/// how a healthy agent should cross a room under fire. The health term decides how much cover
-/// matters, not whether it exists.
-fn exposure(inputs: ConsiderationInputs, agents: Query<&Health, With<Agent>>) -> Option<f32> {
-    let (ai, _pawn, _ctx, _action, _params) = inputs.0;
+/// `Shoot` is an in-place Action: picking it does not cancel the walk the agent was on, which is
+/// right in itself - a man should be able to fire on his way somewhere. What it must not mean is
+/// firing *while walking* at an enemy he can already see from where he stands. A moving
+/// shooter's spread is six times the standing one (`SPREAD_PER_MOVE`), so a walk that was
+/// planned before the contact, or planned to close on it, gets the agent there having landed
+/// about one shot in six and having spent the whole time in the open. Standing still is the
+/// better trade on both counts: the aim settles, and nothing about the ground he is on gets
+/// worse for not walking across it.
+///
+/// So an agent whose current pick is `Shoot`, and whose target is alive, in weapon range and in
+/// its view cone from where it stands, drops the walk - the route and the movement intent that
+/// would have it replanned on the next tick. It picks its move again at the next decision if
+/// the fight is over by then; the intent is not cancelled for good, it is simply not what the
+/// agent is doing right now.
+///
+/// A target out of range or out of sight does not stop the walk: closing the distance is
+/// exactly what the walk is for.
+pub fn stop_to_shoot(
+    mut commands: Commands,
+    arena: Res<Arena>,
+    last: Res<crate::brain::LastPicks>,
+    shooters: Query<(Entity, &Position, &Facing, &Weapon, &ShootAt, &crate::agents::Slot), (With<Agent>, With<crate::movement::Route>)>,
+    targets: Query<(&Position, &Health), With<Agent>>,
+) {
+    for (entity, position, facing, weapon, intent, slot) in shooters.iter() {
+        // The pick, not the component: `ShootAt` is left behind when Shoot is no longer the
+        // Action being run (nothing clears it), so it says what the agent last aimed at, not
+        // what it is doing now.
+        if last.0.get(&slot.0).map(|name| name.as_str()) != Some("Shoot") {
+            continue;
+        }
 
-    let health = agents.get(ai).ok()?;
+        let Ok((target, health)) = targets.get(intent.0) else {
+            continue;
+        };
 
-    Some(0.25 + 0.75 * (1. - health.fraction()))
+        if !health.is_alive() {
+            continue;
+        }
+
+        let here = position.cell();
+        let there = target.cell();
+
+        if Arena::distance(here, there) > weapon.range {
+            continue;
+        }
+
+        if !crate::vision::sees(&arena, here, facing.0, there) {
+            continue;
+        }
+
+        debug!("stop-to-shoot: {entity:?} at {here:?} stands to fire at {there:?}");
+
+        if let Ok(mut agent) = commands.get_entity(entity) {
+            agent.remove::<crate::movement::Route>();
+            agent.remove::<crate::brain::AdvanceTo>();
+            agent.remove::<crate::brain::MoveToward>();
+            agent.remove::<crate::brain::PatrolTo>();
+            agent.remove::<crate::cover::SeekCover>();
+            agent.remove::<crate::waypoints::CruiseTo>();
+            agent.remove::<crate::brain::WanderTo>();
+            agent.remove::<crate::brain::Regrouping>();
+        }
+    }
 }
 
 /// Turns "shoot that one" into an intent the game will resolve.

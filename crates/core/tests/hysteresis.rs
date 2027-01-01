@@ -16,8 +16,8 @@ use cranium_core::considerations::{
 };
 use cranium_core::context::Context;
 use cranium_core::hysteresis::{
-    incumbent_affinity, recency_penalty, ActionHistory, HistoryEntry, Outcome,
-    REPEATABLE_PARAM, HISTORY_CAPACITY,
+    commit_to_goal, cooldown, incumbent_affinity, recency_penalty, ActionHistory, HistoryEntry,
+    Outcome, REPEATABLE_PARAM, HISTORY_CAPACITY, WINDOW_PARAM,
 };
 use cranium_core::identifiers::ActionId;
 use cranium_core::reflectmap::{ReflectMap, I32Marker};
@@ -173,4 +173,78 @@ fn a_recent_success_suppresses_a_repeat_unless_it_is_repeatable() {
         score(app.world(), ai, ctx, ConsiderationParams::new(params)),
         Some(1.0)
     );
+}
+
+#[test]
+fn a_cooldown_counts_from_the_pick_whatever_it_was_aimed_at() {
+    let (mut app, ai) = history_test_app();
+    app.register_consideration(cooldown, "test::cooldown");
+    cranium_core::considerations::reinit_consideration_queries(app.world_mut());
+
+    // The pick was on one context; the candidate on the table is another. A cooldown is about
+    // the Action, so the target makes no difference.
+    record(&mut app, ai, context_with(1), 3, Outcome::Running);
+
+    let mut params = CraniumKvMap::<String, cranium_core::considerations::ParamValue>::default();
+    params.insert(String::from(WINDOW_PARAM), cranium_core::considerations::ParamValue::Float(100.0));
+
+    app.world_mut().resource_mut::<CraniumClock>().snap_to_tick(5);
+    assert_eq!(
+        score(app.world(), ai, context_with(2), ConsiderationParams::new(params.clone())),
+        Some(0.0)
+    );
+
+    // Past the window it is available again, on any target.
+    app.world_mut().resource_mut::<CraniumClock>().snap_to_tick(10_000);
+    assert_eq!(
+        score(app.world(), ai, context_with(2), ConsiderationParams::new(params)),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn a_cooldown_with_no_history_scores_neutrally() {
+    let (mut app, ai) = history_test_app();
+    app.register_consideration(cooldown, "test::cooldown");
+    cranium_core::considerations::reinit_consideration_queries(app.world_mut());
+
+    assert_eq!(score(app.world(), ai, context_with(1), Default::default()), Some(1.0));
+}
+
+#[test]
+fn committing_to_the_goal_scores_only_the_incumbent_context() {
+    let (mut app, ai) = history_test_app();
+    app.register_consideration(commit_to_goal, "test::commit");
+    cranium_core::considerations::reinit_consideration_queries(app.world_mut());
+
+    // Nothing running: every candidate is as good as any other.
+    assert_eq!(score(app.world(), ai, context_with(1), Default::default()), Some(1.0));
+
+    record(&mut app, ai, context_with(1), 3, Outcome::Running);
+
+    // The incumbent's own target is the one that scores; any other candidate of the same Action
+    // is vetoed, so a gate that flickers with position cannot swap the goal under the walk.
+    assert_eq!(score(app.world(), ai, context_with(1), Default::default()), Some(1.0));
+    assert_eq!(score(app.world(), ai, context_with(2), Default::default()), Some(0.0));
+}
+
+#[test]
+fn committing_to_the_goal_does_not_score_another_action() {
+    let (mut app, ai) = history_test_app();
+    app.register_consideration(commit_to_goal, "test::commit");
+    cranium_core::considerations::reinit_consideration_queries(app.world_mut());
+
+    // An incumbent of a different Action is not this Action's goal to commit to.
+    app.world_mut()
+        .entity_mut(ai)
+        .get_mut::<ActionHistory>()
+        .unwrap()
+        .record(HistoryEntry {
+            action: ActionId::from_string(String::from("ruin:other")),
+            context: context_with(1),
+            tick: 3,
+            outcome: Outcome::Running,
+        });
+
+    assert_eq!(score(app.world(), ai, context_with(2), Default::default()), Some(1.0));
 }
