@@ -9,8 +9,7 @@ This branch houses a demo app built on top of Cranium 0.15 prerelease code and B
 [![Downloads](https://img.shields.io/crates/d/cranium.svg)](https://crates.io/crates/cranium)
 [![Docs](https://docs.rs/cranium/badge.svg)](https://docs.rs/cranium/latest/cranium/)
 
-
-<video src="video/CraniumArenaDemo1.mp4" controls muted loop playsinline width="720"></video>
+https://github.com/user-attachments/assets/79794a9b-9f94-405a-a4ad-3a5a280137fb
 
 [Watch the demo video](video/CraniumArenaDemo1.mp4)
 
